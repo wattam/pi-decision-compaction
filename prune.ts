@@ -1,5 +1,5 @@
 import type { ClassifierChoiceQuestion } from "@earendil-works/pi-ai";
-import { planRequests, type Block, type DecisionRequest, type Scores } from "./classifier.ts";
+import { planRequests, type Block, type DecisionRequest, type Outline, type Scores } from "./classifier.ts";
 import { headEnd, itemHeading, partHeading, sliceText, splitsPair, trimmedEnd, type Item, type Part, type Transcript } from "./transcript.ts";
 
 /** Bodies up to this length are not scored. */
@@ -8,6 +8,9 @@ const SMALL = 240;
 const HEAD = 200;
 /** Characters that an excerpt keeps at each end. One less when the cut would split a surrogate pair. */
 const EXCERPT = 300;
+/** Characters of a message, and of a tool input or output, that its outline keeps. */
+const MESSAGE_OUTLINE = 1_000;
+const TOOL_OUTLINE = 300;
 /** Calls below this combined probability are reduced for good. */
 const KEEP_FLOOR = 0.5;
 
@@ -108,6 +111,11 @@ function collect(transcript: Transcript, tail: number): { cells: Cell[]; pairs: 
     return { cells, pairs, units: cells.flatMap((cell) => cell.units) };
 }
 
+function outlineOf(kind: Item["kind"], text: string): Outline {
+    const limit = kind === "user" || kind === "text" ? MESSAGE_OUTLINE : TOOL_OUTLINE;
+    return { text: text.length > limit ? `${text.slice(0, headEnd(text, limit))}…` : text, fromUser: kind === "user" };
+}
+
 function buildBlocks(transcript: Transcript, prior: Cut): Block[] {
     const blocks: Block[] = [];
     for (const { items, hidden } of transcript.entries) {
@@ -117,10 +125,13 @@ function buildBlocks(transcript: Transcript, prior: Cut): Block[] {
             if (item.kind === "result") {
                 for (const [index, part] of item.parts.entries()) {
                     const text = part.id in prior ? `[… cut at an earlier compaction: ${part.to - part.from} chars not shown …]` : sliceText(item.body, part);
-                    blocks.push({ id: part.id, text: (index === 0 ? heading : "") + (item.parts.length > 1 ? partHeading(part) : "") + text });
+                    // One outline stands for all parts of an output.
+                    const outline = index === 0 ? outlineOf(item.kind, heading + text) : undefined;
+                    blocks.push({ id: part.id, text: (index === 0 ? heading : "") + (item.parts.length > 1 ? partHeading(part) : "") + text, outline });
                 }
             } else {
-                blocks.push({ id: item.id, text: heading + item.body, input: item.kind === "call" ? { prefix: heading, body: item.body } : undefined });
+                const text = heading + item.body;
+                blocks.push({ id: item.id, text, input: item.kind === "call" ? { prefix: heading, body: item.body } : undefined, outline: outlineOf(item.kind, text) });
             }
         }
     }

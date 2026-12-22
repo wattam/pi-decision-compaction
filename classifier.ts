@@ -4,6 +4,8 @@ import { headEnd } from "./transcript.ts";
 
 const WINDOW_SHARE = 0.9;
 const STATE_SHARE = 0.7;
+/** Share for outlines of the rest of the session when it is split. Taken from the share of the state. */
+const OUTLINE_SHARE = 0.2;
 /** OpenRouter reports no question limit per model. This is the limit of `subquadratic/subq-snap-1.3`, the lowest found among models with a large enough window. */
 const MAX_QUESTIONS = 256;
 const MAX_PARALLEL = 8;
@@ -11,11 +13,21 @@ const TIMEOUT_MS = 70_000;
 /** Smallest slice in characters to aim for. */
 const MIN_SLICE = 500;
 
+const EARLIER = "[earlier in the session, incomplete: the beginnings of the user's messages]";
+const EXCERPT = "[a part of the session in full]";
+const LATER = "[later in the session, incomplete: the beginnings of messages, tool inputs and tool outputs]";
+
+/** Stands for a block in requests that do not hold it. Those of the user also stand for earlier blocks. */
+export interface Outline {
+    text: string;
+    fromUser: boolean;
+}
 /** One piece of evidence. `input` holds the two parts of `text` for a tool input, which can be split into slices. */
 export interface Block {
     id: string;
     text: string;
     input?: { prefix: string; body: string };
+    outline?: Outline;
 }
 export type Questions = Record<string, ClassifierChoiceQuestion>;
 export type Scores = Record<string, Record<string, number>>;
@@ -25,13 +37,15 @@ export interface DecisionRequest {
 }
 export class DecisionRequestError extends Error {}
 
-/** A block or question with its share of the serialized request in characters. */
+/** A block or question with its weighted share of the serialized request. */
 interface PlannedQuestion {
     id: string;
     question: ClassifierChoiceQuestion;
     size: number;
 }
 interface PlannedBlock {
+    /** Position of the original block in the session. */
+    index: number;
     text: string;
     size: number;
     questions: PlannedQuestion[];
@@ -44,12 +58,25 @@ function withoutMediaUrls(text: string): string {
     return text.replace(/data:(?=[a-z]+\/[\w.+-]*[;,])/gi, "data :");
 }
 
-/** Characters of a text inside a JSON string. */
-function escapedLength(text: string): number {
-    return JSON.stringify(text).length - 2;
+/**
+ * Size of serialized text in characters at `CHARS_PER_TOKEN`. Digits and characters outside ASCII count as one token each,
+ * because many tokenizers do not merge them. Otherwise logs, hashes and non-Latin text could exceed the real window.
+ */
+function weigh(serialized: string): number {
+    let size = serialized.length;
+    for (let index = 0; index < serialized.length; index++) {
+        const code = serialized.charCodeAt(index);
+        if (code > 127 || (code >= 48 && code <= 57)) size += CHARS_PER_TOKEN - 1;
+    }
+    return size;
 }
 
-const LINE_END = escapedLength("\n");
+/** Weighted size of a text inside a JSON string. */
+function escapedSize(text: string): number {
+    return weigh(JSON.stringify(text)) - 2;
+}
+
+const LINE_END = escapedSize("\n");
 
 function answerSize({ criteria }: ClassifierChoiceQuestion): number {
     return (32 + 16 * Object.keys(criteria).length) * CHARS_PER_TOKEN;
@@ -59,11 +86,52 @@ function planQuestion(id: string, { type, instructions, criteria }: ClassifierCh
     const labels = Object.entries(criteria).map(([label, text]) => [label, withoutMediaUrls(text)]);
     const question: ClassifierChoiceQuestion = { type, instructions: withoutMediaUrls(instructions), criteria: Object.fromEntries(labels) };
     // Count the key and colon here. Separators belong only between entries.
-    return { id, question, size: JSON.stringify(id).length + JSON.stringify(question).length + 1 + answerSize(question) };
+    return { id, question, size: weigh(JSON.stringify(id)) + weigh(JSON.stringify(question)) + 1 + answerSize(question) };
 }
 
-function planBlock(text: string, questions: PlannedQuestion[]): PlannedBlock {
-    return { text, size: escapedLength(text), questions };
+function planBlock(index: number, text: string, questions: PlannedQuestion[]): PlannedBlock {
+    return { index, text, size: escapedSize(text), questions };
+}
+
+interface PlannedOutline {
+    index: number;
+    text: string;
+    size: number;
+    fromUser: boolean;
+}
+
+/** The outlines of a session, most useful first: the user's first message, the user's other messages, then the rest, each newest first. */
+function rankOutlines(blocks: Block[]): PlannedOutline[] {
+    const outlines = blocks.flatMap(({ outline }, index) => {
+        if (!outline) return [];
+        const text = withoutMediaUrls(outline.text);
+        return [{ index, text, size: escapedSize(text), fromUser: outline.fromUser }];
+    }).reverse();
+    const user = outlines.filter(({ fromUser }) => fromUser);
+    return [...user.slice(-1), ...user.slice(0, -1), ...outlines.filter(({ fromUser }) => !fromUser)];
+}
+
+/** The text of a group between the ranked outlines of the session around it that fit `room`. */
+function surround(group: PlannedBlock[], outlines: PlannedOutline[], room: number): { text: string; added: number } {
+    const text = group.map((block) => block.text).join("\n");
+    const first = group[0].index;
+    const last = group[group.length - 1].index;
+    const labels = [EARLIER, EXCERPT, LATER].reduce((sum, label) => sum + escapedSize(label) + LINE_END, 0);
+    const selected: PlannedOutline[] = [];
+    let added = labels;
+    for (const outline of outlines) {
+        if (outline.index <= last && !(outline.fromUser && outline.index < first)) continue;
+        const size = outline.size + LINE_END;
+        if (added + size > room) continue;
+        selected.push(outline);
+        added += size;
+    }
+    if (selected.length === 0) return { text, added: 0 };
+    selected.sort((a, b) => a.index - b.index);
+    const earlier = selected.filter(({ index }) => index < first).map((outline) => outline.text);
+    const later = selected.filter(({ index }) => index > last).map((outline) => outline.text);
+    const lines = [...(earlier.length ? [EARLIER, ...earlier] : []), EXCERPT, text, ...(later.length ? [LATER, ...later] : [])];
+    return { text: lines.join("\n"), added };
 }
 
 /** End of the longest slice from `from` whose escaped text fits `room`. Never ends inside a surrogate pair. */
@@ -72,7 +140,7 @@ function sliceEnd(text: string, from: number, room: number): number {
     let high = Math.min(text.length, from + Math.max(0, room));
     while (low < high) {
         const middle = Math.ceil((low + high) / 2);
-        if (escapedLength(text.slice(from, middle)) <= room) low = middle;
+        if (escapedSize(text.slice(from, middle)) <= room) low = middle;
         else high = middle - 1;
     }
     const end = headEnd(text, low);
@@ -82,7 +150,8 @@ function sliceEnd(text: string, from: number, room: number): number {
 
 /**
  * Divides blocks and questions into requests that fit 90% of the window with room for the answers.
- * Each question is in a request with its block. `slices` maps a tool input that was split to its question IDs.
+ * Each question is in a request with its block. When the session is split, outlines stand for the blocks that a request does not hold.
+ * `slices` maps a tool input that was split to its question IDs.
  */
 export function planRequests(
     modelId: string, window: number, head: string, blocks: Block[], questions: Map<string, { block: string; question: ClassifierChoiceQuestion }>,
@@ -91,9 +160,12 @@ export function planRequests(
     if (questions.size === 0) return { requests: [], slices };
     const total = Math.floor(window * WINDOW_SHARE) * CHARS_PER_TOKEN;
     const stateTarget = Math.floor(total * STATE_SHARE);
+    const outlines = rankOutlines(blocks);
+    const outlineTarget = outlines.length > 0 ? Math.floor(total * OUTLINE_SHARE) : 0;
+    const groupTarget = stateTarget - outlineTarget;
     const start = withoutMediaUrls(head);
     // The head touches the first block. Only subsequent blocks need a separator.
-    const fixed = JSON.stringify({ model: modelId, state: { session: "" }, questions: {} }).length + escapedLength(start);
+    const fixed = weigh(JSON.stringify({ model: modelId, state: { session: "" }, questions: {} })) + escapedSize(start);
     if (fixed > total) throw tooLarge();
 
     const questionsOf = new Map<string, PlannedQuestion[]>();
@@ -102,18 +174,18 @@ export function planRequests(
     }
 
     /** Splits a block that is too large for one request, when it can be split. */
-    const split = (block: Block): PlannedBlock[] => {
+    const split = (block: Block, index: number): PlannedBlock[] => {
         const asked = questionsOf.get(block.id) ?? [];
         const text = withoutMediaUrls(block.text);
-        const planned = planBlock(text, asked);
+        const planned = planBlock(index, text, asked);
         const parts: PlannedBlock[] = [];
         if (asked.length === 0) {
-            if (fixed + planned.size <= stateTarget) return [planned];
+            if (fixed + planned.size <= groupTarget) return [planned];
             // Nothing is asked about this text, so what does not fit beside a large head is left out.
-            const room = stateTarget - fixed;
+            const room = groupTarget - fixed;
             for (let from = 0; room >= MIN_SLICE && from < text.length;) {
                 const to = sliceEnd(text, from, room);
-                parts.push(planBlock(text.slice(from, to), []));
+                parts.push(planBlock(index, text.slice(from, to), []));
                 from = to;
             }
             return parts;
@@ -127,12 +199,12 @@ export function planRequests(
                 const sliceId = `${id}.s${ids.length + 1}`;
                 const heading = `${prefix}[slice ${sliceId}] `;
                 const sliceQuestion = planQuestion(sliceId, { ...question, instructions: `${question.instructions} Judge only slice ${sliceId} of it, the text after "[slice ${sliceId}]".` });
-                const used = fixed + escapedLength(heading);
+                const used = fixed + escapedSize(heading);
                 const limit = total - sliceQuestion.size;
                 // A large head may push the state past its target, but never the request past its total.
-                const room = Math.max(Math.min(stateTarget, limit) - used, Math.min(MIN_SLICE, limit - used));
+                const room = Math.max(Math.min(groupTarget, limit) - used, Math.min(MIN_SLICE, limit - used));
                 const to = sliceEnd(body, from, room);
-                parts.push(planBlock(heading + body.slice(from, to), [sliceQuestion]));
+                parts.push(planBlock(index, heading + body.slice(from, to), [sliceQuestion]));
                 ids.push(sliceId);
                 from = to;
             }
@@ -147,13 +219,16 @@ export function planRequests(
     const pack = (group: PlannedBlock[]): DecisionRequest[] => {
         const asked = group.flatMap((block) => block.questions);
         if (asked.length === 0) return [];
-        const stateSize = sizeOf(group);
-        if (asked.some(({ size }) => stateSize + size > total)) {
+        const groupSize = sizeOf(group);
+        const largest = Math.max(...asked.map(({ size }) => size));
+        if (groupSize + largest > total) {
             if (group.length === 1) throw tooLarge();
             const middle = Math.ceil(group.length / 2);
             return [...pack(group.slice(0, middle)), ...pack(group.slice(middle))];
         }
-        const state = start + group.map(({ text }) => text).join("\n");
+        const { text, added: outlineSize } = surround(group, outlines, Math.min(outlineTarget, total - groupSize - largest));
+        const state = start + text;
+        const stateSize = groupSize + outlineSize;
         const requests: DecisionRequest[] = [];
         let size = Number.POSITIVE_INFINITY;
         let count = 0;
@@ -168,21 +243,25 @@ export function planRequests(
             count++;
         }
         for (const { questions } of requests) {
-            const body = JSON.stringify({ model: modelId, state: { session: state }, questions });
+            const body = weigh(JSON.stringify({ model: modelId, state: { session: state }, questions }));
             const answers = Object.values(questions).reduce((sum, question) => sum + answerSize(question), 0);
-            if (body.length + answers > total) throw tooLarge();
+            if (body + answers > total) throw tooLarge();
         }
         return requests;
     };
 
-    const whole = blocks.map(({ id, text }) => planBlock(withoutMediaUrls(text), questionsOf.get(id) ?? []));
-    const questionSize = whole.reduce((sum, block) => block.questions.reduce((part, { size }) => part + size, sum), 0);
-    if (questions.size <= MAX_QUESTIONS && sizeOf(whole) + questionSize + questions.size - 1 <= total) return { requests: pack(whole), slices };
+    const whole = blocks.map(({ id, text }, index) => planBlock(index, withoutMediaUrls(text), questionsOf.get(id) ?? []));
+    const wholeSize = sizeOf(whole);
+    const sizes = whole.flatMap((block) => block.questions.map(({ size }) => size));
+    const oneRequest = questions.size <= MAX_QUESTIONS && wholeSize + sizes.reduce((sum, size) => sum + size, 0) + questions.size - 1 <= total;
+    // A state within its target is repeated whole, so only the questions are divided.
+    const oneState = wholeSize <= stateTarget && sizes.every((size) => wholeSize + size <= total);
+    if (oneRequest || oneState) return { requests: pack(whole), slices };
 
     const groups: PlannedBlock[][] = [];
     let groupSize = Number.POSITIVE_INFINITY;
     for (const block of blocks.flatMap(split)) {
-        if (groupSize + LINE_END + block.size > stateTarget) {
+        if (groupSize + LINE_END + block.size > groupTarget) {
             groups.push([]);
             groupSize = fixed;
         }

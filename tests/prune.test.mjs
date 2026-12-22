@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { prune } from "../prune.ts";
 import { buildArchive, readBranch } from "../transcript.ts";
-import { answers, byUnit, createSession, DECISION_MODEL, lineOf, lines, unitOf } from "./helpers.mjs";
+import { answers, assertWithinLimits, byUnit, createSession, DECISION_MODEL, lineOf, lines, unitOf } from "./helpers.mjs";
 
 /** Prunes everything before the `tail` entry with a fake decision model. */
 async function run(session, { tail, room = 1_000_000, scores, decide = byUnit(scores), prior = {}, instructions, window = 262_144 }) {
@@ -393,6 +393,30 @@ test("/compact instructions are read by the decision model but never added to th
     for (const { instructions } of Object.values(requests[0].questions)) assert.ok(instructions.endsWith(" Judge it against the user's request at the top and the session."));
     assert.ok(!text.includes("AUTH"));
     assert.ok(!(await run(session, { tail })).requests[0].state.includes(tag));
+});
+
+test("every request of a split session shows the user's goal and the later session around its own part", async (t) => {
+    const session = createSession(t);
+    session.user("GOAL: fix the login bug.");
+    const reads = Array.from({ length: 30 }, (_, index) => session.tool("read", { path: `file${index}.ts` }, lines(20, `OUTPUT${index}`), { text: `FINDING ${index}.` }));
+    session.tool("edit", { path: "login.ts" }, "edited", { text: "LATEST WORK." });
+    const tail = session.user("CURRENT request.");
+    const window = 16_000;
+    const { requests, units } = await run(session, { tail, window });
+    assertWithinLimits(requests, window);
+    assert.ok(requests.length > 1);
+    assert.deepEqual(units.sort(), reads.map(({ result }) => result).sort());
+    for (const { state, questions } of requests) {
+        const asked = Object.values(questions).map((question) => reads.findIndex(({ result }) => result === unitOf(question)));
+        const own = asked.map((index) => state.indexOf(lines(20, `OUTPUT${index}`)));
+        assert.ok(own.every((at) => at >= 0), "the evidence is complete");
+        const goal = state.indexOf("GOAL: fix the login bug.");
+        assert.ok(goal >= 0 && goal < Math.min(...own));
+        for (const text of ["LATEST WORK.", "CURRENT request."]) {
+            assert.ok(state.lastIndexOf(text) > Math.max(...own), text);
+            assert.equal(state.split(text).length, 2, `${text} is shown once`);
+        }
+    }
 });
 
 test("harness lines are left out and do not end a note", async (t) => {

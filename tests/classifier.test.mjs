@@ -37,6 +37,16 @@ test("a split session keeps every request within the limit and every question wi
     }
 });
 
+test("digits and characters outside ASCII count as one token each", () => {
+    const window = 4_000;
+    for (const text of ["7", "漢"]) {
+        const blocks = Array.from({ length: 20 }, (_, index) => block(`u${index}`, text.repeat(1_000)));
+        const { requests } = planRequests(DECISION_MODEL, window, "", blocks, about(blocks));
+        assert.deepEqual(requests.flatMap(({ questions }) => Object.keys(questions)), blocks.map(({ id }) => id));
+        for (const { state } of requests) assert.ok(state.split(text).length - 1 <= window * 0.9, `${text} fits at one token each`);
+    }
+});
+
 test("an oversized tool input gets one question per slice and is covered completely", () => {
     const window = 4_000;
     const body = lines(300, "INPUT");

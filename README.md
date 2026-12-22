@@ -70,6 +70,7 @@ Requests are not retried.
 
 ## Privacy and limits
 
+- A session that does not fit in one request is scored in parts. Each request also has the beginnings of the user's messages and of the later session, as far as they fit. A higher `triggerTokens` means more parts and less accurate cuts.
 - Scoring and `recall` send most of the session, including tool outputs, to OpenRouter and the model's provider. Secrets are not redacted.
 - Free OpenRouter models allow 20 requests per minute, and 50 or 1,000 requests per day depending on the credits purchased. A reached limit is a failed request.
 
