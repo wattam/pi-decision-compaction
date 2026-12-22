@@ -1,0 +1,256 @@
+import type { ClassifierChoiceQuestion } from "@earendil-works/pi-ai";
+import { CHARS_PER_TOKEN, type DecisionModel, type ModelRegistry } from "./config.ts";
+import { headEnd } from "./transcript.ts";
+
+const WINDOW_SHARE = 0.9;
+const STATE_SHARE = 0.7;
+/** OpenRouter reports no question limit per model. This is the limit of `subquadratic/subq-snap-1.3`, the lowest found among models with a large enough window. */
+const MAX_QUESTIONS = 256;
+const MAX_PARALLEL = 8;
+const TIMEOUT_MS = 70_000;
+/** Smallest slice in characters to aim for. */
+const MIN_SLICE = 500;
+
+/** One piece of evidence. `input` holds the two parts of `text` for a tool input, which can be split into slices. */
+export interface Block {
+    id: string;
+    text: string;
+    input?: { prefix: string; body: string };
+}
+export type Questions = Record<string, ClassifierChoiceQuestion>;
+export type Scores = Record<string, Record<string, number>>;
+export interface DecisionRequest {
+    state: string;
+    questions: Questions;
+}
+export class DecisionRequestError extends Error {}
+
+/** A block or question with its share of the serialized request in characters. */
+interface PlannedQuestion {
+    id: string;
+    question: ClassifierChoiceQuestion;
+    size: number;
+}
+interface PlannedBlock {
+    text: string;
+    size: number;
+    questions: PlannedQuestion[];
+}
+
+const tooLarge = () => new DecisionRequestError("the request text does not fit the decision model's context window");
+
+/** Some decision models reject text that contains media URLs. */
+function withoutMediaUrls(text: string): string {
+    return text.replace(/data:(?=[a-z]+\/[\w.+-]*[;,])/gi, "data :");
+}
+
+/** Characters of a text inside a JSON string. */
+function escapedLength(text: string): number {
+    return JSON.stringify(text).length - 2;
+}
+
+const LINE_END = escapedLength("\n");
+
+function answerSize({ criteria }: ClassifierChoiceQuestion): number {
+    return (32 + 16 * Object.keys(criteria).length) * CHARS_PER_TOKEN;
+}
+
+function planQuestion(id: string, { type, instructions, criteria }: ClassifierChoiceQuestion): PlannedQuestion {
+    const labels = Object.entries(criteria).map(([label, text]) => [label, withoutMediaUrls(text)]);
+    const question: ClassifierChoiceQuestion = { type, instructions: withoutMediaUrls(instructions), criteria: Object.fromEntries(labels) };
+    // Count the key and colon here. Separators belong only between entries.
+    return { id, question, size: JSON.stringify(id).length + JSON.stringify(question).length + 1 + answerSize(question) };
+}
+
+function planBlock(text: string, questions: PlannedQuestion[]): PlannedBlock {
+    return { text, size: escapedLength(text), questions };
+}
+
+/** End of the longest slice from `from` whose escaped text fits `room`. Never ends inside a surrogate pair. */
+function sliceEnd(text: string, from: number, room: number): number {
+    let low = from;
+    let high = Math.min(text.length, from + Math.max(0, room));
+    while (low < high) {
+        const middle = Math.ceil((low + high) / 2);
+        if (escapedLength(text.slice(from, middle)) <= room) low = middle;
+        else high = middle - 1;
+    }
+    const end = headEnd(text, low);
+    if (end <= from) throw tooLarge();
+    return end;
+}
+
+/**
+ * Divides blocks and questions into requests that fit 90% of the window with room for the answers.
+ * Each question is in a request with its block. `slices` maps a tool input that was split to its question IDs.
+ */
+export function planRequests(
+    modelId: string, window: number, head: string, blocks: Block[], questions: Map<string, { block: string; question: ClassifierChoiceQuestion }>,
+): { requests: DecisionRequest[]; slices: Map<string, string[]> } {
+    const slices = new Map<string, string[]>();
+    if (questions.size === 0) return { requests: [], slices };
+    const total = Math.floor(window * WINDOW_SHARE) * CHARS_PER_TOKEN;
+    const stateTarget = Math.floor(total * STATE_SHARE);
+    const start = withoutMediaUrls(head);
+    // The head touches the first block. Only subsequent blocks need a separator.
+    const fixed = JSON.stringify({ model: modelId, state: { session: "" }, questions: {} }).length + escapedLength(start);
+    if (fixed > total) throw tooLarge();
+
+    const questionsOf = new Map<string, PlannedQuestion[]>();
+    for (const [id, { block, question }] of questions) {
+        questionsOf.set(block, [...(questionsOf.get(block) ?? []), planQuestion(id, question)]);
+    }
+
+    /** Splits a block that is too large for one request, when it can be split. */
+    const split = (block: Block): PlannedBlock[] => {
+        const asked = questionsOf.get(block.id) ?? [];
+        const text = withoutMediaUrls(block.text);
+        const planned = planBlock(text, asked);
+        const parts: PlannedBlock[] = [];
+        if (asked.length === 0) {
+            if (fixed + planned.size <= stateTarget) return [planned];
+            // Nothing is asked about this text, so what does not fit beside a large head is left out.
+            const room = stateTarget - fixed;
+            for (let from = 0; room >= MIN_SLICE && from < text.length;) {
+                const to = sliceEnd(text, from, room);
+                parts.push(planBlock(text.slice(from, to), []));
+                from = to;
+            }
+            return parts;
+        }
+        if (!block.input || asked.every(({ size }) => fixed + planned.size + size <= total)) return [planned];
+        const prefix = withoutMediaUrls(block.input.prefix);
+        const body = withoutMediaUrls(block.input.body);
+        for (const { id, question } of asked) {
+            const ids: string[] = [];
+            for (let from = 0; from < body.length;) {
+                const sliceId = `${id}.s${ids.length + 1}`;
+                const heading = `${prefix}[slice ${sliceId}] `;
+                const sliceQuestion = planQuestion(sliceId, { ...question, instructions: `${question.instructions} Judge only slice ${sliceId} of it, the text after "[slice ${sliceId}]".` });
+                const used = fixed + escapedLength(heading);
+                const limit = total - sliceQuestion.size;
+                // A large head may push the state past its target, but never the request past its total.
+                const room = Math.max(Math.min(stateTarget, limit) - used, Math.min(MIN_SLICE, limit - used));
+                const to = sliceEnd(body, from, room);
+                parts.push(planBlock(heading + body.slice(from, to), [sliceQuestion]));
+                ids.push(sliceId);
+                from = to;
+            }
+            slices.set(id, ids);
+        }
+        return parts;
+    };
+
+    const sizeOf = (group: PlannedBlock[]) => group.reduce((sum, { size }, index) => sum + size + (index ? LINE_END : 0), fixed);
+
+    /** Requests that repeat the blocks of a group and divide its questions. Halves the group when a question does not fit beside it. */
+    const pack = (group: PlannedBlock[]): DecisionRequest[] => {
+        const asked = group.flatMap((block) => block.questions);
+        if (asked.length === 0) return [];
+        const stateSize = sizeOf(group);
+        if (asked.some(({ size }) => stateSize + size > total)) {
+            if (group.length === 1) throw tooLarge();
+            const middle = Math.ceil(group.length / 2);
+            return [...pack(group.slice(0, middle)), ...pack(group.slice(middle))];
+        }
+        const state = start + group.map(({ text }) => text).join("\n");
+        const requests: DecisionRequest[] = [];
+        let size = Number.POSITIVE_INFINITY;
+        let count = 0;
+        for (const { id, question, size: added } of asked) {
+            if (size + 1 + added > total || count === MAX_QUESTIONS) {
+                requests.push({ state, questions: {} });
+                size = stateSize;
+                count = 0;
+            }
+            requests[requests.length - 1].questions[id] = question;
+            size += added + (count ? 1 : 0);
+            count++;
+        }
+        for (const { questions } of requests) {
+            const body = JSON.stringify({ model: modelId, state: { session: state }, questions });
+            const answers = Object.values(questions).reduce((sum, question) => sum + answerSize(question), 0);
+            if (body.length + answers > total) throw tooLarge();
+        }
+        return requests;
+    };
+
+    const whole = blocks.map(({ id, text }) => planBlock(withoutMediaUrls(text), questionsOf.get(id) ?? []));
+    const questionSize = whole.reduce((sum, block) => block.questions.reduce((part, { size }) => part + size, sum), 0);
+    if (questions.size <= MAX_QUESTIONS && sizeOf(whole) + questionSize + questions.size - 1 <= total) return { requests: pack(whole), slices };
+
+    const groups: PlannedBlock[][] = [];
+    let groupSize = Number.POSITIVE_INFINITY;
+    for (const block of blocks.flatMap(split)) {
+        if (groupSize + LINE_END + block.size > stateTarget) {
+            groups.push([]);
+            groupSize = fixed;
+        }
+        const group = groups[groups.length - 1];
+        groupSize += block.size + (group.length ? LINE_END : 0);
+        group.push(block);
+    }
+    return { requests: groups.flatMap(pack), slices };
+}
+
+function isAnswer(answer: unknown, labels: string[]): answer is { probabilities: Record<string, number> } {
+    if (typeof answer !== "object" || answer === null) return false;
+    const { type, choice, probabilities } = answer as { type?: unknown; choice?: unknown; probabilities?: Record<string, unknown> | null };
+    return type === "choice" && typeof choice === "string" && labels.includes(choice) && labels.every((label) => {
+        const probability = probabilities?.[label];
+        return typeof probability === "number" && probability >= 0 && probability <= 1;
+    });
+}
+
+/** Sends one request once. The deadline also covers what the registry does before the transport starts. */
+async function send(registry: ModelRegistry, model: DecisionModel, request: DecisionRequest, signals: AbortSignal[]): Promise<Scores> {
+    const deadline = new AbortController();
+    const signal = AbortSignal.any([...signals, deadline.signal]);
+    signal.throwIfAborted();
+    const timer = setTimeout(() => deadline.abort(new DecisionRequestError(`the decision model did not answer within ${TIMEOUT_MS / 1_000} seconds`)), TIMEOUT_MS);
+    let stop = () => {};
+    const stopped = new Promise<never>((_, reject) => { stop = () => reject(signal.reason); });
+    signal.addEventListener("abort", stop);
+    try {
+        const pending = registry.classify(model, { state: { session: request.state }, questions: request.questions }, { signal, timeoutMs: TIMEOUT_MS, maxRetries: 0 });
+        // The race also handles a rejection that arrives after the request was given up.
+        const result = await Promise.race([stopped, pending]);
+        if (result.stopReason !== "stop") throw new DecisionRequestError(result.errorMessage || `request ${result.stopReason}`);
+        return Object.fromEntries(Object.entries(request.questions).map(([id, { criteria }]) => {
+            const answer: unknown = result.answers[id];
+            const labels = Object.keys(criteria);
+            if (!isAnswer(answer, labels)) throw new DecisionRequestError(`the decision model returned no valid answer for ${id}`);
+            return [id, Object.fromEntries(labels.map((label) => [label, answer.probabilities[label]]))];
+        }));
+    } finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+    }
+}
+
+/** Returns the probabilities by question ID. The first failure cancels all other requests and is the only one reported. */
+export async function ask(registry: ModelRegistry, model: DecisionModel, requests: DecisionRequest[], signal: AbortSignal | undefined): Promise<Scores> {
+    signal?.throwIfAborted();
+    const batch = new AbortController();
+    const signals = signal ? [batch.signal, signal] : [batch.signal];
+    const scores: Scores = {};
+    let next = 0;
+    const work = async () => {
+        while (next < requests.length && !batch.signal.aborted) {
+            try {
+                Object.assign(scores, await send(registry, model, requests[next++], signals));
+            } catch (error) {
+                batch.abort(error);
+                throw error;
+            }
+        }
+    };
+    try {
+        await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, requests.length) }, work));
+    } catch (error) {
+        if (signal?.aborted) throw signal.reason;
+        if (error instanceof DecisionRequestError) throw error;
+        throw new DecisionRequestError(error instanceof Error ? error.message : String(error));
+    }
+    return scores;
+}
