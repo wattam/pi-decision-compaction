@@ -74,6 +74,10 @@ Requests are not retried.
 - Scoring and `recall` send most of the session, including tool outputs, to OpenRouter and the model's provider. Secrets are not redacted.
 - Free OpenRouter models allow 20 requests per minute, and 50 or 1,000 requests per day depending on the credits purchased. A reached limit is a failed request.
 
+## Compaction message
+
+Pi's compaction messages show the context size before and after, for example `Compacted from 250k to 70k tokens`. The size after is an estimate. This patches the private `InteractiveMode.addMessageToChat`.
+
 ## Status event
 
 Other extensions can ask for the active trigger and kept size. Send `{ ctx, reply }` on `pi.events` as `pi-decision-compaction:status`. The extension calls `reply` once, synchronously. The types are in `status.ts`.

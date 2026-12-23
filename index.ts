@@ -1,5 +1,6 @@
-import { getCurrentSystemMessage, isRecoverableLength } from "@earendil-works/pi-ai";
+import { isRecoverableLength } from "@earendil-works/pi-ai";
 import { estimateTokens, getLatestCompactionEntry, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { contextTokens, showCompactionSizes } from "./compaction-message.ts";
 import { compactionLimits, contextWindowOf, DEFAULT_KEEP_SHARE, DEFAULT_TRIGGER_TOKENS, readSettings, resolveDecisionModel, resolveTrigger, type DecisionModel, type DecisionSettings } from "./config.ts";
 import { compactByDecision, type DecisionInput, type DecisionOutcome } from "./decision-compaction.ts";
 import { inheritFileOps, rebuildPreparation, runPiCompaction } from "./pi-compaction.ts";
@@ -23,10 +24,8 @@ function projectedTokens({ entries, context }: TurnEndEvent, ctx: ExtensionConte
         const drafts = entries.filter((draft) => draft.type === "custom_message");
         return drafts.reduce((sum, draft) => sum + estimateTokens({ ...draft, role: "custom", timestamp: 0 }), known);
     }
-    // Pi's estimate is missing or predates an edit. System messages are patches of one effective message.
-    const system = getCurrentSystemMessage(context.contextMessages);
-    const conversation = context.contextMessages.filter(({ role }) => role !== "system");
-    return conversation.reduce((sum, message) => sum + estimateTokens(message), system ? estimateTokens(system) : 0);
+    // Pi's estimate is missing or predates an edit.
+    return contextTokens(context.contextMessages);
 }
 
 /** Whether Pi's overflow recovery compacts and retries this response. Repeats the length condition of Pi's `_checkCompaction`. */
@@ -57,6 +56,9 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
     /** Fallback warnings to show after the compaction. Pi's interactive mode redraws the chat when it ends, which removes earlier notifications. */
     let pendingWarnings: string[] = [];
     let idleCheck: ReturnType<typeof setInterval> | undefined;
+
+    // Pi can draw the chat before session_start.
+    const hideCompactionSizes = showCompactionSizes();
 
     const showWarnings = (ctx: ExtensionContext) => {
         clearInterval(idleCheck);
@@ -175,7 +177,10 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         showWarnings(ctx);
     });
 
-    pi.on("session_shutdown", () => { clearInterval(idleCheck); });
+    pi.on("session_shutdown", () => {
+        clearInterval(idleCheck);
+        hideCompactionSizes();
+    });
 
     pi.events.on("pi-decision-compaction:status", (data) => {
         const { ctx, reply } = data as StatusRequest;
