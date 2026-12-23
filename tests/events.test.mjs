@@ -3,16 +3,17 @@ import { readdirSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { combineUsage } from "../classifier.ts";
 import extension from "../index.ts";
 import harness from "./fixtures/harness.mjs";
 import {
-    assertWithinLimits, byUnit, captureStderr, chatModel, createContext, createHost, createRegistry, createSession, DECISION_MODEL, decisionModel, hasArchive,
-    lines, longSession, newestSize, partialBatch, promptly, resultOf, SMALL_TRIGGER, spaceOf, turnEndEvent, usageOf,
+    answers, assertWithinLimits, byUnit, captureStderr, chatModel, createContext, createHost, createRegistry, createSession, DECISION_MODEL, decisionModel, hasArchive,
+    lines, longSession, newestSize, partialBatch, promptly, resultOf, settle, SMALL_TRIGGER, spaceOf, turnEndEvent, usageOf,
 } from "./helpers.mjs";
 
 const TRIGGER = SMALL_TRIGGER.decisionCompaction.triggerTokens;
-const LIMIT = Math.floor(0.35 * TRIGGER * 3);
-const failing = () => createRegistry({ classify: (model) => resultOf(model, {}, { stopReason: "error", errorMessage: "HTTP 429" }) });
+const LIMIT = Math.floor(0.35 * TRIGGER) * 2;
+const failing = (usage) => createRegistry({ classify: (model) => resultOf(model, {}, { stopReason: "error", errorMessage: "HTTP 429", usage }) });
 const unusable = () => createRegistry({ model: decisionModel({ contextWindow: 65_536 }) });
 
 /** Loads the extension for a long session at its trigger. Startup notices are dropped. */
@@ -29,7 +30,8 @@ const fileOps = () => ({ read: new Set(), written: new Set(), edited: new Set() 
 
 /** Pi's own compaction request. `tokensBefore` defaults to the trigger. */
 function beforeCompact({ host, ctx, session }, { reason = "threshold", tokensBefore = TRIGGER, signal = new AbortController().signal, ...overrides } = {}) {
-    const event = { type: "session_before_compact", reason, willRetry: reason === "overflow", signal, branchEntries: session.branch(), preparation: { tokensBefore, fileOps: fileOps() }, ...overrides };
+    const preparation = { tokensBefore, fileOps: fileOps(), messagesToSummarize: [], turnPrefixMessages: [] };
+    const event = { type: "session_before_compact", reason, willRetry: reason === "overflow", signal, branchEntries: session.branch(), preparation, ...overrides };
     return host.emit(event, ctx).then((result) => ({ result, event }));
 }
 
@@ -228,10 +230,10 @@ test("nothing starts after a completed turn when automatic compaction cannot run
     }
 });
 
-test("a failed request is sent once, warns once and starts Pi compaction at the same point", async (t) => {
+test("a failed request warns once and starts Pi compaction at the same point", async (t) => {
     const run = await start(t, { registry: failing() });
     const { drafts } = await run.turnEnd();
-    assert.equal(run.registry.requests.length, 1);
+    assert.equal(run.registry.requests.length, 2);
     assert.equal(kindOf(drafts[0]), "pi");
     assert.ok(drafts[0].summary.includes("PI SUMMARY"));
     assert.equal(drafts[0].usage.cost.total, 0.5);
@@ -254,21 +256,26 @@ test("the selected classifier ID and window govern decision request splitting", 
         const settings = { decisionModel: DECISION_MODEL, decisionCompaction: { triggerTokens: TRIGGER, decisionModel: id } };
         const run = await start(t, { session, registry, settings });
         assert.equal(kindOf((await run.turnEnd()).drafts[0]), "decision");
-        assert.ok(contextWindow === 262_144 ? registry.requests.length > 1 : registry.requests.length === 1);
+        assert.ok(contextWindow === 262_144 ? registry.requests.length > 2 : registry.requests.length === 2);
         assertWithinLimits(registry.requests, contextWindow, id);
         for (const { model } of registry.requests) assert.equal(model.id, id);
         const asked = registry.requests.flatMap(({ questions }) => Object.keys(questions));
-        assert.equal(asked.length, 200);
+        assert.equal(asked.length, 400, "every question is asked in two orders");
         assert.equal(new Set(asked).size, 200);
     }
 });
 
-test("an invalid answer discards partial scores and starts Pi compaction without waiting for siblings", async (t) => {
+/** A session that needs several scoring requests. Escaping doubles the serialized size, so even a two-worker scheduler needs at least two batches. */
+function splitSession(t) {
     const session = createSession(t);
     session.user("go");
-    // Escaping doubles the serialized size. Even a two-worker scheduler needs at least two batches.
-    for (let i = 0; i < 4; i++) session.tool("read", { path: String(i) }, "\\".repeat(300_000));
+    for (let i = 0; i < 4; i++) session.tool("read", { path: String(i) }, `${i}${"\\".repeat(300_000)}`);
     session.assistant("Done.");
+    return session;
+}
+
+test("a failed request discards partial scores and starts Pi compaction without waiting for siblings", async (t) => {
+    const session = splitSession(t);
     const batch = partialBatch(t, { dead: 1 });
     const run = await start(t, { session, registry: batch.registry });
     const { drafts } = await promptly(run.turnEnd());
@@ -318,23 +325,26 @@ test("Pi compaction runs silently when decision compaction does not apply", asyn
     crowded.user("u".repeat(LIMIT));
     crowded.assistant("Done.");
     const uncut = createRegistry({ decide: () => ({ needed: 1 }) });
-    for (const [name, options, asked] of [
-        ["nothing to cut", { registry: uncut, tokens: 100_000, settings: { decisionCompaction: { triggerTokens: 100_000 } } }, true],
-        ["over the limit", { session: crowded }, false],
-        ["decision model not usable", { registry: unusable() }, false],
+    for (const [reason, options, asked] of [
+        ["nothing would be cut", { registry: uncut, tokens: 100_000, settings: { decisionCompaction: { triggerTokens: 100_000 } } }, true],
+        ["the result is over the limit", { session: crowded }, true],
+        ["no usable decision model", { registry: unusable() }, false],
     ]) {
         const session = options.session ?? longSession(t);
         const run = await start(t, { ...options, session });
-        assert.equal(kindOf((await run.turnEnd()).drafts[0]), "pi", name);
-        assert.deepEqual(run.ctx.notices, [], name);
-        if (asked) assert.equal(run.registry.requests.length, 1, name);
+        const [draft] = (await run.turnEnd()).drafts;
+        assert.equal(kindOf(draft), "pi", reason);
+        assert.equal(draft.details.decisionCompaction.reason, reason);
+        assert.deepEqual(run.ctx.notices, [], reason);
+        assert.equal(run.registry.requests.length, asked ? 2 : 0, reason);
     }
 });
 
 test("a --no-session session uses Pi compaction at the same trigger and writes no file", async (t) => {
     const session = longSession(t, { persisted: false });
     const run = await start(t, { session });
-    assert.equal(kindOf((await run.turnEnd()).drafts[0]), "pi");
+    const [draft] = (await run.turnEnd()).drafts;
+    assert.deepEqual(draft.details.decisionCompaction, { version: 1, kind: "pi", reason: "the session is not saved" });
     assert.equal(run.registry.requests.length, 0);
     assert.deepEqual(run.ctx.notices, []);
     assert.deepEqual(readdirSync(session.agentDir), []);
@@ -444,6 +454,70 @@ test("a failed decision compaction leaves Pi's own compaction running with the i
     const { result, event } = await beforeCompact(run, { reason: "overflow" });
     assert.equal(result, undefined);
     assert.deepEqual(event.preparation.fileOps, { read: new Set(["early.ts"]), written: new Set(), edited: new Set(["changed.ts"]) });
+});
+
+test("files of shell commands reach the lists of the compaction that Pi continues", async (t) => {
+    const run = await start(t, { registry: unusable() });
+    const messages = (command) => [{ role: "assistant", content: [{ type: "toolCall", id: command, name: "bash", arguments: { command } }] }];
+    const preparation = { tokensBefore: TRIGGER, fileOps: fileOps(), messagesToSummarize: messages("cat src/a.ts"), turnPrefixMessages: messages("rm src/b.ts") };
+    assert.equal((await beforeCompact(run, { reason: "manual", preparation })).result, undefined);
+    assert.deepEqual(preparation.fileOps, { read: new Set(["src/a.ts"]), written: new Set(), edited: new Set(["src/b.ts"]) });
+});
+
+const COST = usageOf({ input: 100, output: 10, cost: 0.25 });
+/** The usage of a session that fits one request, which is sent in two orders. */
+const BOTH = combineUsage(COST, COST);
+
+test("a decision compaction carries its usage and its record at both events", async (t) => {
+    const run = await start(t, { registry: createRegistry({ classify: (model, { questions }) => resultOf(model, answers(questions, () => ({ dead: 1 })), { usage: COST }) }) });
+    const [draft] = (await run.turnEnd()).drafts;
+    const { result } = await beforeCompact(run, { reason: "manual" });
+    for (const { usage, details } of [draft, result.compaction]) {
+        assert.equal(usage.cost.total, 0.5);
+        assert.equal(usage.input, 200);
+        const { kind, archive, attempt } = details.decisionCompaction;
+        assert.deepEqual([kind, archive], ["decision", run.session.archiveFile]);
+        assert.deepEqual([attempt.model, attempt.requests, attempt.usage], [DECISION_MODEL, 2, usage]);
+        assert.ok(Number.isInteger(attempt.durationMs) && attempt.durationMs >= 0);
+        assert.deepEqual(Object.keys(attempt.scores.byId), Object.keys(run.registry.requests[0].questions));
+    }
+    assert.deepEqual(run.host.usages, [], "the compaction entry already counts the usage");
+});
+
+test("the usage of a failed attempt is added to the Pi compaction after it", async (t) => {
+    const run = await start(t, { registry: failing(COST) });
+    const [{ usage, details }] = (await run.turnEnd()).drafts;
+    // The fake chat model reports 7 input and 3 output tokens for 0.5.
+    assert.deepEqual([usage.input, usage.output, usage.totalTokens, usage.cost.total], [207, 23, 230, 1]);
+    const { reason, attempt } = details.decisionCompaction;
+    assert.equal(reason, "HTTP 429");
+    assert.deepEqual([attempt.model, attempt.requests, attempt.usage.cost.total, "scores" in attempt], [DECISION_MODEL, 2, 0.5, false]);
+    assert.deepEqual(run.host.usages, []);
+});
+
+test("usage without a compaction entry of this extension is recorded on its own", async (t) => {
+    const record = (note, usage = BOTH) => [{ kind: "decision_compaction", provider: "openrouter", model: DECISION_MODEL, usage, note }];
+    const continued = await start(t, { registry: failing(COST) });
+    assert.equal((await beforeCompact(continued, { reason: "manual" })).result, undefined);
+    assert.deepEqual(continued.host.usages, record("HTTP 429"));
+
+    const { streamSimple } = createRegistry({ summarize: () => ({ stopReason: "error", errorMessage: "bad request" }) });
+    const failed = await start(t, { registry: Object.assign(failing(COST), { streamSimple }) });
+    assert.deepEqual((await failed.turnEnd()).drafts, []);
+    assert.deepEqual(failed.host.usages, record("HTTP 429"));
+
+    const controller = new AbortController();
+    const registry = createRegistry({
+        async classify(model, { questions }) {
+            if (registry.requests.length === 1) return resultOf(model, answers(questions, () => ({ dead: 1 })), { usage: COST });
+            await settle();
+            controller.abort();
+            return resultOf(model, {}, { stopReason: "aborted" });
+        },
+    });
+    const cancelled = await start(t, { session: splitSession(t), registry, signal: controller.signal });
+    assert.deepEqual((await cancelled.turnEnd()).drafts, []);
+    assert.deepEqual(cancelled.host.usages, record("cancelled", COST));
 });
 
 test("a turn-end Pi compaction keeps the file lists of the earlier decision compaction", async (t) => {

@@ -2,8 +2,10 @@ import {
     buildSessionProjection, compact, findCutPoint, getLatestCompactionEntry, SettingsManager,
     type CompactionEntryDraft, type ExtensionAPI, type ExtensionContext, type FileOperations, type ProjectedSessionEntry, type SessionBeforeCompactEvent, type SessionBoundaryDraft, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+import { combineUsage } from "./classifier.ts";
 import type { CompactionLimits } from "./config.ts";
-import { fileLists, fileSuffix, isRecord, ownDetails } from "./decision-compaction.ts";
+import { fileLists, fileSuffix, isRecord, ownDetails, type Fallback, type SavedDetails } from "./decision-compaction.ts";
+import { shellFiles } from "./shell-files.ts";
 import type { AgentMessage } from "./transcript.ts";
 
 type Preparation = SessionBeforeCompactEvent["preparation"];
@@ -11,21 +13,29 @@ type Preparation = SessionBeforeCompactEvent["preparation"];
 /** Pi's timeout value for "no timeout". */
 const NO_TIMEOUT_MS = 2_147_483_647;
 
-function addFileOp(name: string, args: unknown, fileOps: FileOperations): void {
-    const path = isRecord(args) ? args.path : undefined;
+function addFileOp(name: string, args: unknown, succeeded: boolean, fileOps: FileOperations): void {
+    if (!isRecord(args)) return;
+    const { path, command } = args;
+    if (name === "bash" && typeof command === "string") {
+        const { read, modified } = shellFiles(command, succeeded);
+        for (const file of read) fileOps.read.add(file);
+        for (const file of modified) fileOps.edited.add(file);
+    }
     if (typeof path !== "string" || path === "") return;
     if (name === "read") fileOps.read.add(path);
     else if (name === "write") fileOps.written.add(path);
     else if (name === "edit") fileOps.edited.add(path);
 }
 
-/** Adds the files of tool calls, including calls made from codemode scripts. */
+/** Adds the files of tool calls and of their shell commands, including calls made from codemode scripts. */
 export function collectFileOps(messages: AgentMessage[], fileOps: FileOperations): void {
+    const succeeded = new Set<string>();
+    for (const message of messages) if (message.role === "toolResult" && !message.isError) succeeded.add(message.toolCallId);
     for (const message of messages) {
         if (message.role === "toolResult") {
-            for (const call of message.nestedCalls?.calls ?? []) addFileOp(call.name, call.arguments, fileOps);
+            for (const call of message.nestedCalls?.calls ?? []) addFileOp(call.name, call.arguments, call.status === "ok", fileOps);
         } else if (message.role === "assistant") {
-            for (const block of message.content ?? []) if (block.type === "toolCall") addFileOp(block.name, block.arguments, fileOps);
+            for (const block of message.content ?? []) if (block.type === "toolCall") addFileOp(block.name, block.arguments, succeeded.has(block.id), fileOps);
         }
     }
 }
@@ -101,8 +111,10 @@ export function rebuildPreparation(branch: SessionEntry[], drafts: SessionBounda
     return preparation;
 }
 
-/** Runs Pi's compaction with the request settings that Pi itself would use. */
-export async function runPiCompaction(pi: ExtensionAPI, ctx: ExtensionContext, preparation: Preparation, signal: AbortSignal | undefined): Promise<CompactionEntryDraft> {
+/** Runs Pi's compaction with the request settings that Pi itself would use. The usage includes the attempt before it. */
+export async function runPiCompaction(
+    pi: ExtensionAPI, ctx: ExtensionContext, preparation: Preparation, signal: AbortSignal | undefined, fallback: Fallback,
+): Promise<CompactionEntryDraft> {
     if (!ctx.model) throw new Error("No model selected");
     const { retry, httpIdleTimeoutMs } = pi.getSettings();
     const manager = SettingsManager.inMemory({ retry, httpIdleTimeoutMs });
@@ -118,8 +130,9 @@ export async function runPiCompaction(pi: ExtensionAPI, ctx: ExtensionContext, p
         }),
         undefined, manager.getRetrySettings(),
     );
+    const decisionCompaction: SavedDetails = { version: 1, kind: "pi", ...fallback };
     return {
-        type: "compaction", summary, firstKeptEntryId, usage,
-        details: { ...(isRecord(details) ? details : {}), ...fileLists(details), decisionCompaction: { version: 1, kind: "pi" } },
+        type: "compaction", summary, firstKeptEntryId, usage: combineUsage(fallback.attempt?.usage, usage),
+        details: { ...(isRecord(details) ? details : {}), ...fileLists(details), decisionCompaction },
     };
 }

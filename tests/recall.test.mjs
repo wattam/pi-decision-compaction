@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import { registerRecall } from "../recall.ts";
 import { buildArchive } from "../transcript.ts";
-import { createContext, createHost, createRegistry, createSession, decisionModel, hasArchive, image, lineOf, lines, partialBatch, promptly, resultOf, settle } from "./helpers.mjs";
+import { answers, createContext, createHost, createRegistry, createSession, DECISION_MODEL, decisionModel, hasArchive, image, lineOf, lines, partialBatch, promptly, resultOf, settle, usageOf } from "./helpers.mjs";
 
 const NOTHING = "The archive holds nothing more that answers these questions. What there is, is already in your context.";
 
@@ -25,7 +25,7 @@ function setup(session, { scores = {}, decide = byMarker(scores), classify, wind
         const result = await tool.execute("call", { questions }, signal, undefined, ctx);
         return { ...result, text: result.content.map(({ text }) => text).join("\n") };
     };
-    return { recall, registry, tool };
+    return { recall, registry, tool, host };
 }
 
 /** A compacted session with one short-named tool output per text. */
@@ -104,7 +104,8 @@ test("pieces that share an archive line are returned in text order, not by proba
 
 test("passages, labels and scoring requests never hold half a surrogate pair", async (t) => {
     const session = createSession(t);
-    const message = `x${"😀".repeat(3_000)}`;
+    // Different characters, because equal pieces count as duplicates.
+    const message = `x${"😀".repeat(1_000)}${"😁".repeat(1_000)}${"😂".repeat(1_000)}`;
     session.user(message);
     session.tool("write", { pp: "😀".repeat(100) }, "RESULT");
     compacted(session);
@@ -194,6 +195,37 @@ test("text that is already in the context is not returned", async (t) => {
     session.tool("read", { path: "b" }, "a kept output");
     const { text } = await setup(session, everything).recall(["anything?"]);
     assert.ok(text !== NOTHING && !text.includes("a kept output"));
+});
+
+test("inputs and outputs of earlier recalls are neither asked about nor sent", async (t) => {
+    const session = createSession(t);
+    const original = session.tool("read", { path: "a" }, "ALPHA result");
+    session.tool("recall", { questions: ["EARLIER question"] }, "[EARLIER label]\nALPHA result", { text: "Asking the archive." });
+    compacted(session);
+    const { recall, registry } = setup(session, { decide: ({ instructions }) => (instructions.includes("Judge output") ? { q1: 1 } : { none: 1 }) });
+    assert.deepEqual(bodies(await recall(["What is alpha?"])), [`${original.result}.1`]);
+    for (const { state, questions } of registry.requests) {
+        assert.ok(!state.includes("EARLIER") && !JSON.stringify(questions).includes("of recall"));
+        assert.ok(state.includes("Asking the archive."), "the assistant's text beside the call stays");
+    }
+});
+
+test("a passage that an earlier recall brought back into the context is not returned again", async (t) => {
+    const { session, results } = outputs(t, "ALPHA result", "BETA result");
+    const { recall } = setup(session, { scores: { [results[0]]: { q1: 0.9 }, [results[1]]: { q1: 0.8 } } });
+    const first = await recall(["q"]);
+    assert.deepEqual(bodies(first), results.map((id) => `${id}.1`));
+    session.tool("recall", { questions: ["q"] }, first.text.split("\n\n")[0]);
+    assert.deepEqual(bodies(await recall(["q"])), [`${results[1]}.1`]);
+});
+
+test("of passages with the same text only the newest is asked about, and it takes one place", async (t) => {
+    const { session, results } = outputs(t, "SAME", "SAME", "second", "SAME", "third");
+    const scores = Object.fromEntries([1, 1, 0.5, 0.9, 0.4].map((q1, index) => [results[index], { q1 }]));
+    const { recall, registry } = setup(session, { scores });
+    assert.deepEqual(bodies(await recall(["q"])), [2, 3, 4].map((index) => `${results[index]}.1`));
+    const asked = registry.requests.flatMap(({ questions }) => Object.keys(questions));
+    assert.deepEqual(results.map((id) => asked.includes(`${id}.1`)), [false, false, true, true, true]);
 });
 
 test("every part of a long output can be returned, also the middle of an excerpt", async (t) => {
@@ -304,11 +336,35 @@ test("every request holds the full questions and the evidence of the passages it
     assert.equal(asked.size, texts.length);
 });
 
-test("a failed request is not retried and names the archive", async (t) => {
+test("a passage without a valid answer is not returned", async (t) => {
+    const { session, results } = outputs(t, ...Array.from({ length: 10 }, (_, index) => `RESULT ${index}`));
+    const { recall } = setup(session, {
+        classify(model, { questions }) {
+            const given = answers(questions, byMarker({ [results[0]]: { q1: 0.9 }, [results[1]]: { q1: 0.5 } }));
+            delete given[`${results[0]}.1`];
+            return resultOf(model, given);
+        },
+    });
+    assert.deepEqual(bodies(await recall(["q"])), [`${results[1]}.1`]);
+});
+
+test("a failed request names the archive", async (t) => {
     const { session } = outputs(t, "ALPHA");
     const { recall, registry } = setup(session, { classify: (model) => resultOf(model, {}, { stopReason: "error", errorMessage: "HTTP 429" }) });
     await assert.rejects(recall(["q"]), { message: `recall failed: HTTP 429. The full session text is in ${session.archiveFile}; read it by line number.` });
     assert.equal(registry.requests.length, 1);
+});
+
+test("the usage of successful and failed calls is recorded for the decision model", async (t) => {
+    const usage = usageOf({ input: 100, cost: 0.25 });
+    for (const overrides of [{}, { stopReason: "error", errorMessage: "HTTP 429" }]) {
+        const { recall, host } = setup(outputs(t, "ALPHA").session, {
+            classify: (model, { questions }) => resultOf(model, answers(questions, () => ({ q1: 1 })), { usage, ...overrides }),
+        });
+        if (overrides.stopReason) await assert.rejects(recall(["q"]), /HTTP 429/);
+        else assert.match((await recall(["q"])).text, /ALPHA/);
+        assert.deepEqual(host.usages, [{ kind: "recall", provider: "openrouter", model: DECISION_MODEL, usage }]);
+    }
 });
 
 test("a failed recall batch returns no partial passages and cancels stalled requests immediately", async (t) => {
@@ -372,10 +428,10 @@ test("scoring IDs distinguish same-line passages with identical prefixes without
     const first = "x".repeat(1_999) + "A";
     const second = "x".repeat(1_999) + "B";
     const entry = session.user(first + second);
-    const { recall, registry } = setup(compacted(session), { decide: ({ instructions }) => instructions.includes(`[passage ${entry}.p2]`) ? { q1: 1 } : { none: 1 } });
+    const { recall, registry } = setup(compacted(session), { decide: ({ instructions }) => instructions.includes(`[passage ${entry}.2]`) ? { q1: 1 } : { none: 1 } });
     const result = await recall(["which ends in B?"]);
     const [{ questions, state }] = registry.requests;
-    for (const [id, evidence] of [[`${entry}.p1`, first], [`${entry}.p2`, second]]) {
+    for (const [id, evidence] of [[`${entry}.1`, first], [`${entry}.2`, second]]) {
         assert.ok(questions[id].instructions.includes(`[passage ${id}]`));
         assert.ok(state.includes(`[passage ${id}] [the user's message ${entry}, its lines 1–1]\n${evidence}`));
     }

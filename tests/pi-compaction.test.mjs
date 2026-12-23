@@ -158,6 +158,26 @@ test("file lists of another extension's compaction are not inherited", (t) => {
     assert.equal(fileOps.read.size, 0);
 });
 
+test("files of shell commands are collected, also from codemode scripts", (t) => {
+    const session = createSession(t);
+    session.user("go");
+    session.tool("bash", { command: "cd src && cat a.ts b.ts && sed -i 's/x/y/' b.ts" }, "ok");
+    session.tool("bash", { command: "echo 'unclosed > c.ts" }, "error");
+    session.tool("bash", { command: "npm test && rm passed.ts" }, "ok");
+    session.tool("bash", { command: "npm test && rm failed.ts" }, "failed", { isError: true });
+    session.tool("codemode", { code: "x" }, "ok", { nestedCalls: { calls: [
+        { name: "bash", arguments: { command: "cat > nested.ts <<'E'\ntext\nE" } },
+        { name: "bash", arguments: { command: "npm test && rm nested-passed.ts" }, status: "ok" }, { name: "bash", arguments: { command: "npm test && rm nested-failed.ts" }, status: "error" },
+        { name: "bash", arguments: { command: 1 } }, { name: "bash", arguments: undefined },
+    ] } });
+    session.user("next request ".repeat(60));
+    session.assistant("Answer.");
+    const { fileOps } = rebuildPreparation(session.branch(), [], limits(100), 1);
+    assert.deepEqual(sorted(fileOps), { read: ["src/a.ts", "src/b.ts"], written: [], edited: ["nested-passed.ts", "nested.ts", "passed.ts", "src/b.ts"] });
+});
+
+const FALLBACK = { reason: "test" };
+
 async function compactWith(t, { settings = {}, summarize, model, signal } = {}) {
     const session = createSession(t);
     twoTurns(session);
@@ -165,7 +185,7 @@ async function compactWith(t, { settings = {}, summarize, model, signal } = {}) 
     const ctx = createContext(session, { registry });
     if (model === null) ctx.model = undefined;
     const preparation = rebuildPreparation(session.branch(), [], limits(100), 1);
-    return { registry, preparation, run: () => runPiCompaction(createHost(settings).pi, ctx, preparation, signal) };
+    return { registry, preparation, run: () => runPiCompaction(createHost(settings).pi, ctx, preparation, signal, FALLBACK) };
 }
 
 test("Pi compaction returns a draft with the summary, usage, file lists and marker", async (t) => {
@@ -176,7 +196,7 @@ test("Pi compaction returns a draft with the summary, usage, file lists and mark
     assert.ok(draft.summary.startsWith("PI SUMMARY"));
     assert.equal(draft.firstKeptEntryId, preparation.firstKeptEntryId);
     assert.equal(draft.usage.cost.total, 0.5);
-    assert.deepEqual(draft.details, { readFiles: ["read.ts"], modifiedFiles: ["edited.ts"], decisionCompaction: { version: 1, kind: "pi" } });
+    assert.deepEqual(draft.details, { readFiles: ["read.ts"], modifiedFiles: ["edited.ts"], decisionCompaction: { version: 1, kind: "pi", reason: "test" } });
     assert.equal(registry.summaries.length, 1);
     assert.equal(registry.summaries[0].model.id, chatModel().id);
     assert.equal(registry.summaries[0].options.signal, signal);
@@ -230,7 +250,7 @@ for (const [name, fromHook, marker] of [["this extension", true, { decisionCompa
         for (const preparation of [rebuilt, prepared]) {
             assert.ok(preparation.messagesToSummarize.length > 0);
             const registry = createRegistry();
-            const { summary } = await runPiCompaction(createHost().pi, createContext(session, { registry }), preparation, undefined);
+            const { summary } = await runPiCompaction(createHost().pi, createContext(session, { registry }), preparation, undefined, FALLBACK);
             const request = JSON.stringify(registry.summaries[0].context.messages);
             assert.ok(request.includes("EARLIER") && !request.includes("<read-files>") && !request.includes("<modified-files>"));
             assert.equal(summary, "PI SUMMARY\n\n<read-files>\na.ts\nb.ts\n</read-files>\n\n<modified-files>\nc.ts\n</modified-files>");
@@ -261,7 +281,7 @@ for (const source of ["turn_end", "session_before_compact"]) {
             } else {
                 const signal = new AbortController().signal;
                 assert.equal(await host.emit({ type: source, reason: "manual", preparation, branchEntries: session.branch(), signal }, ctx), undefined);
-                draft = await runPiCompaction(host.pi, ctx, preparation, signal);
+                draft = await runPiCompaction(host.pi, ctx, preparation, signal, FALLBACK);
             }
             const history = suffix === lists ? body : body + suffix;
             const updated = "\n\n<read-files>\nb.ts\n</read-files>\n\n<modified-files>\na.ts\nc.ts\n</modified-files>";

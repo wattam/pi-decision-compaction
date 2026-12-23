@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, 
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { archivePath, writeArchive } from "../archive.ts";
-import { bashResultBody, buildArchive, messageChars, pieces, readBranch } from "../transcript.ts";
+import { bashResultBody, buildArchive, messageChars, pieces, readBranch, systemChars } from "../transcript.ts";
 import { createSession, image, lines, spaceOf, workspace } from "./helpers.mjs";
 
 const itemsOf = (transcript, entryId) => transcript.entries.find(({ entry }) => entry.id === entryId).items;
@@ -74,12 +74,12 @@ test("the archive holds the original text without thinking, images, summaries or
         `[output ${output}] read`, "one", "two",
         `[call ${long.call}] grep {"pattern":"x"}`,
         `[output ${long.result}] grep`, `[part ${long.result}.1]`, lines(20, "LONG"), `[part ${long.result}.2]`, lines(20, "LONG", 21),
-        `[user ${status}] [harness] status`,
+        `[extension message ${status}] [harness] status`,
         `[call ${bash}.c1] user_bash {"command":"npm test"}`,
         `[output ${bash}] user_bash`, "failed", "Command exited with code 2", "[Output truncated. Full output: /tmp/full.log]",
         `[empty ${thinking}]`,
         `[empty ${blank}]`,
-        `[user ${summary}] [summary of a branch of this session that was left]`, "Tried a patch.",
+        `[summary of a left branch ${summary}]`, "Tried a patch.",
     ].join("\n")}\n`);
 });
 
@@ -104,6 +104,26 @@ test("archive ranges point at the archived text of entries, items and parts", (t
     assert.equal(archived(archive, item.archive), archived(archive, rangeOf(archive, result)));
     assert.deepEqual(item.parts.map(({ id }) => id), [1, 2, 3].map((n) => `${result}.${n}`));
     for (const [index, part] of item.parts.entries()) assert.equal(archived(archive, part.archive), lines(20, "RANGE", 1 + 20 * index));
+});
+
+test("messages and tool inputs have parts with their own archive lines", (t) => {
+    const session = createSession(t);
+    const body = lines(60, "PART");
+    const input = { content: "w".repeat(5_000) };
+    const user = session.user(body);
+    const spoken = session.assistant([{ type: "text", text: body }, { type: "toolCall", id: "c", name: "write", arguments: input }]);
+    const extension = session.custom("notes", body);
+    const branch = session.manager.branchWithSummary(session.manager.getLeafId(), body);
+    const archive = buildArchive(session.entries());
+    for (const [id, kind] of [[user, "user"], [spoken, "text"], [extension, "extension"], [branch, "branch"]]) {
+        const [item] = archive.items.get(id);
+        assert.equal(item.kind, kind);
+        assert.deepEqual(item.parts.map((part) => part.id), [1, 2, 3].map((n) => `${id}.${n}`));
+        for (const [index, part] of item.parts.entries()) assert.ok(archived(archive, part.archive).endsWith(lines(20, "PART", 1 + 20 * index)), `${kind} ${part.id}`);
+    }
+    const call = archive.items.get(spoken)[1];
+    assert.deepEqual(call.parts.map(({ id, archive: range }) => [id, range]), [1, 2, 3].map((n) => [`${spoken}.c1.${n}`, call.archive]));
+    assert.equal(call.parts.map(({ from, to }) => call.body.slice(from, to)).join(""), JSON.stringify(input));
 });
 
 test("later entries on any branch leave the earlier archive lines unchanged", (t) => {
@@ -239,6 +259,12 @@ test("message size counts text, thinking, tool calls, images, ! commands and ove
     assert.equal(size({ ...bash, excludeFromContext: true }), 0);
     assert.equal(size({ role: "system", content: "prompt" }), 0);
     assert.equal(messageChars([{ role: "user", content: "a" }, { role: "user", content: "b" }]), 26);
+});
+
+test("system size counts the text, the sections that are set and the tool definitions", () => {
+    const tools = [{ name: "read", description: "Read a file.", parameters: { type: "object" } }];
+    assert.equal(systemChars({ role: "system", content: "prompt", sections: { rules: "12345", old: null }, toolsAdded: tools }), 6 + 5 + JSON.stringify(tools).length);
+    assert.equal(systemChars({ role: "system", content: "" }), 0);
 });
 
 test("the archive file lives in the active agent directory under a safe name", (t) => {

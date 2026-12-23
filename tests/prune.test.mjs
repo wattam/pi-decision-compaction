@@ -4,23 +4,26 @@ import { prune } from "../prune.ts";
 import { buildArchive, readBranch } from "../transcript.ts";
 import { answers, assertWithinLimits, byUnit, createSession, DECISION_MODEL, lineOf, lines, unitOf } from "./helpers.mjs";
 
-/** Prunes everything before the `tail` entry with a fake decision model. */
-async function run(session, { tail, room = 1_000_000, scores, decide = byUnit(scores), prior = {}, instructions, window = 262_144 }) {
+const questionOf = (requests, id) => requests.find(({ questions }) => id in questions).questions[id];
+
+/** Prunes everything before the `tail` entry with a fake decision model. It gives no score to `unanswered` questions. */
+async function run(session, { tail, room = 1_000_000, scores, decide = byUnit(scores), unanswered = () => false, instructions, window = 262_144 }) {
     const archive = buildArchive(session.entries());
     const transcript = readBranch(session.branch(), archive);
     const requests = [];
     const result = await prune({
-        transcript, room, prior, instructions, window, modelId: DECISION_MODEL,
+        transcript, room, instructions, window, modelId: DECISION_MODEL,
         tail: transcript.entries.findIndex(({ entry }) => entry.id === tail),
         async ask(given) {
             requests.push(...given);
             const all = Object.assign({}, ...given.map(({ questions }) => answers(questions, decide)));
-            return Object.fromEntries(Object.entries(all).map(([id, { probabilities }]) => [id, probabilities]));
+            return Object.fromEntries(Object.entries(all).flatMap(([id, { probabilities }]) => (unanswered(questionOf(given, id)) ? [] : [[id, probabilities]])));
         },
     });
     return {
         ...result, archive: archive.text, requests,
-        get units() { return requests.flatMap(({ questions }) => Object.values(questions).map(unitOf)); },
+        /** The units asked about. Every one is asked about in two orders. */
+        get units() { return [...new Set(requests.flatMap(({ questions }) => Object.values(questions).map(unitOf)))]; },
     };
 }
 
@@ -66,41 +69,35 @@ test("repeated tool names are counted in the note", async (t) => {
     assert.equal(text, `[user] go\n[… 3 tool calls omitted (bash ×2, read); ${L(start, start + 8)} …]`);
 });
 
-test("only inputs and outputs longer than 240 characters are scored", async (t) => {
+test("only inputs, outputs and messages longer than 240 characters are scored, never those of the user", async (t) => {
     const session = createSession(t);
     session.user("u".repeat(500));
     const args = (length) => ({ q: "x".repeat(length - JSON.stringify({ q: "" }).length) });
-    session.tool("short", args(240), "o".repeat(240), { text: "t".repeat(500) });
+    session.tool("short", args(240), "o".repeat(240), { text: "t".repeat(240) });
+    const spoken = session.assistant("t".repeat(241));
     const input = session.tool("input", args(241), "ok");
     const output = session.tool("output", {}, "o".repeat(241));
     const long = session.tool("long", {}, lines(60, "LONG"));
     const { units, requests } = await run(session, { tail: session.user("next") });
-    assert.deepEqual(units.sort(), [input.call, output.result, ...[1, 2, 3].map((n) => `${long.result}.${n}`)].sort());
+    assert.deepEqual(units.sort(), [spoken, input.call, output.result, ...[1, 2, 3].map((n) => `${long.result}.${n}`)].sort());
+    const [forward, reversed] = requests;
+    assert.equal(requests.length, 2);
+    assert.equal(forward.state, reversed.state);
+    assert.deepEqual(Object.keys(forward.questions).reverse(), Object.keys(reversed.questions));
     for (const question of requests.flatMap(({ questions }) => Object.values(questions))) assert.deepEqual(Object.keys(question.criteria), ["needed", "gist", "dead"]);
 });
 
-test("calls below a combined probability of 0.5 stay reduced when space remains", async (t) => {
+test("a needed probability of 0.02 restores a call, and a combined one of 0.5 only shows it", async (t) => {
     const session = createSession(t);
     session.user("go");
     const below = session.tool("read", { path: "a" }, "a".repeat(300));
     const at = session.tool("grep", { pattern: "b" }, "b".repeat(300));
-    const scores = { [below.result]: { needed: 0.2, gist: 0.29 }, [at.result]: { needed: 0.25, gist: 0.25 } };
-    const { text, cut, archive } = await run(session, { tail: session.user("next"), scores });
+    const gist = session.tool("bash", { command: "c" }, "c".repeat(300));
+    const scores = { [below.result]: { needed: 0.019, gist: 0.47 }, [at.result]: { needed: 0.02 }, [gist.result]: { needed: 0.019, gist: 0.49 } };
+    const { text, archive } = await run(session, { tail: session.user("next"), scores });
     assert.ok(text.includes(`[… 1 tool call omitted (read); ${pairRange(archive, below)} …]`));
     assert.ok(text.includes(`[tool_result] ${"b".repeat(300)}`));
-    assert.deepEqual(cut, { [`${below.result}.1`]: [0.2, 0.29] });
-});
-
-test("the highest score across input and output keeps the pair", async (t) => {
-    const session = createSession(t);
-    const args = { content: "W".repeat(500) };
-    const first = session.tool("write", args, "A".repeat(600));
-    const second = session.tool("write", args, "B".repeat(600));
-    session.tool("read", {}, "D".repeat(500));
-    const scores = { [first.call]: { needed: 0.6 }, [second.result]: { gist: 0.6 } };
-    const { text } = await run(session, { tail: session.user("next"), scores });
-    for (const letter of ["A", "B"]) assert.ok(text.includes(`[tool_use: write ${JSON.stringify(args)}]\n[tool_result] ${letter.repeat(600)}`));
-    assert.ok(text.includes("1 tool call omitted (read)"));
+    assert.ok(text.includes('[tool_use: bash {"command":"c"}]\n[tool_result] [… lines 1–1 omitted (300 chars); '));
 });
 
 test("the lowest combined score is squeezed before an older more useful call", async (t) => {
@@ -113,7 +110,7 @@ test("the lowest combined score is squeezed before an older more useful call", a
     assert.ok(text.includes("1 tool call omitted (grep)"));
 });
 
-test("squeezing precedes assistant shortening", async (t) => {
+test("tool calls are squeezed out before assistant texts are cut", async (t) => {
     const session = createSession(t);
     const assistant = "A".repeat(600);
     const call = session.tool("read", { path: "x".repeat(180) }, "R".repeat(800), { text: assistant });
@@ -193,24 +190,123 @@ test("a long output whose gist is needed keeps its first and last 300 characters
     const long = session.tool("read", { path: "a" }, "H".repeat(300) + "M".repeat(600) + "T".repeat(300), { text: "One." });
     const short = session.tool("read", { path: "b" }, "S".repeat(850), { text: "Two." });
     const scores = { [long.result]: { needed: 0.1, gist: 0.6 }, [short.result]: { needed: 0.1, gist: 0.5 } };
-    const { text, cut, archive } = await run(session, { tail: session.user("next"), room: 1_000, scores });
+    const { text, archive } = await run(session, { tail: session.user("next"), room: 1_000, scores });
     const line = lineOf(archive, "MMM");
     assert.match(text, new RegExp(`\\[tool_result\\] H{300}\\s*\\[… lines 1–1 omitted \\(600 chars\\); ${L(line)} …\\]\\s*T{300}\\n`));
     assert.ok(!text.includes("MM"));
     assert.ok(!text.includes("SS"), "an output of up to 900 characters gets no excerpt");
     assert.ok(text.length <= 1_000);
-    assert.deepEqual(cut, { [`${short.result}.1`]: [0.1, 0.5] });
 });
 
-test("competing excerpts are selected by combined probability", async (t) => {
+test("competing excerpts are selected by the exact text and the fact they hold", async (t) => {
+    const fact = { needed: 0.1, gist: 0.8 };
+    for (const [first, second, kept] of [[fact, { needed: 0.1, gist: 0.1 }, "A"], [{ needed: 0.6 }, fact, "A"], [{ needed: 0.1, gist: 0.1 }, fact, "B"]]) {
+        const session = createSession(t);
+        const outputs = ["A", "B"].map((letter) => session.tool("read", {}, letter.repeat(1_800)));
+        const scores = { [outputs[0].result]: first, [outputs[1].result]: second };
+        const { text } = await run(session, { tail: session.user("next"), room: 1_100, scores });
+        assert.deepEqual(["A", "B"].filter((letter) => text.includes(letter.repeat(300))), [kept]);
+        assert.equal(text.split(kept.repeat(300)).length, 3);
+        assert.ok(text.includes("1200 chars"));
+    }
+});
+
+test("an excerpt of a needed fact comes before the whole text of a less useful output, and becomes whole when room is left", async (t) => {
     const session = createSession(t);
-    const first = session.tool("read", {}, "A".repeat(1_800));
-    const second = session.tool("read", {}, "B".repeat(1_800));
-    const scores = { [first.result]: { needed: 0.6 }, [second.result]: { needed: 0.1, gist: 0.8 } };
-    const { text } = await run(session, { tail: session.user("next"), room: 1_100, scores });
-    assert.ok(!text.includes("AAA"));
-    assert.equal(text.split("B".repeat(300)).length, 3);
-    assert.ok(text.includes("1200 chars"));
+    session.user("go");
+    const fact = session.tool("bash", { command: "a" }, "F".repeat(2_000), { text: "One." });
+    const other = session.tool("bash", { command: "b" }, "O".repeat(2_000), { text: "Two." });
+    const tail = session.user("next");
+    const scores = { [fact.result]: { needed: 0.2, gist: 0.7 }, [other.result]: { needed: 0.3 } };
+    const at = async (room) => {
+        const { text } = await run(session, { tail, room, scores });
+        assert.ok(text.length <= room);
+        return ["F", "O"].map((letter) => (text.includes(letter.repeat(2_000)) ? "whole" : text.includes(letter.repeat(300)) ? "excerpt" : "cut"));
+    };
+    assert.deepEqual(await at(1_100), ["excerpt", "cut"]);
+    assert.deepEqual(await at(3_200), ["excerpt", "whole"]);
+    assert.equal((await run(session, { tail, room: 5_000, scores })).kind, "nothing");
+});
+
+test("clearly needed text is not torn into excerpts to show more outputs", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const outputs = ["A", "B", "C"].map((letter) => session.tool("bash", { command: letter }, letter.repeat(2_000), { text: "Running." }));
+    const scores = Object.fromEntries(outputs.map(({ result }) => [result, { needed: 0.9 }]));
+    const { text } = await run(session, { tail: session.user("next"), room: 2_700, scores });
+    assert.ok(text.includes("C".repeat(2_000)) && !/A{300}|B{300}/.test(text));
+});
+
+test("a part beside other needed parts of its output comes before an equally needed one that stands alone", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const together = session.tool("bash", { command: "a" }, "ABC".split("").map((letter) => letter.repeat(2_000)).join(""), { text: "One." });
+    const alone = session.tool("bash", { command: "b" }, "XYZ".split("").map((letter) => letter.repeat(2_000)).join(""), { text: "Two." });
+    const scores = {
+        [`${together.result}.1`]: { needed: 0.9 }, [`${together.result}.2`]: { needed: 0.5 }, [`${together.result}.3`]: { needed: 0.9 },
+        [`${alone.result}.2`]: { needed: 0.5 },
+    };
+    const { text } = await run(session, { tail: session.user("next"), room: 6_700, scores });
+    assert.ok(text.includes("ABC".split("").map((letter) => letter.repeat(2_000)).join("")));
+    assert.ok(!text.includes("Y".repeat(300)));
+    // The neighbors only change the order. They do not bring back a part that is not needed itself.
+    const low = await run(session, { tail: session.user("next"), scores: { ...scores, [`${together.result}.2`]: { needed: 0.01 } } });
+    assert.ok(!low.text.includes("B".repeat(300)) && low.text.includes("Y".repeat(2_000)));
+});
+
+test("the size stays exact through every change, also when an excerpt becomes whole", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const outputs = Array.from({ length: 12 }, (_, index) => session.tool("bash", { command: `${index}` }, lines(20 + 25 * (index % 5), `OUT${index}`)));
+    const tail = session.user("next");
+    const scores = Object.fromEntries(outputs.flatMap(({ result }, index) => [result, ...[1, 2, 3, 4, 5, 6].map((n) => `${result}.${n}`)]
+        .map((id, n) => [id, { needed: [0, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95][(7 * index + 3 * n) % 10], gist: ((3 * index + 5 * n) % 7) / 10 }])));
+    const roomy = (await run(session, { tail, scores })).text.length;
+    // With exactly the room it takes, the same text must come out. A wrong count would cut more, or go over the limit.
+    assert.equal((await run(session, { tail, room: roomy, scores })).text.length, roomy);
+    for (let room = 3_000; room < roomy; room += 501) {
+        const { kind, text } = await run(session, { tail, room, scores });
+        assert.equal(kind, "trimmed");
+        assert.equal((await run(session, { tail, room: text.length, scores })).kind, "trimmed");
+        assert.ok(text.length <= room);
+    }
+});
+
+/** Outputs of one part each, and which of them are kept with these scores. */
+async function keptOf(t, needs, { room, length = 1_900 }) {
+    const session = createSession(t);
+    session.user("go");
+    const outputs = needs.map((_, index) => session.tool("bash", { command: `${index}` }, String.fromCharCode(65 + index).repeat(length), { text: "Running." }));
+    const scores = Object.fromEntries(outputs.map(({ result }, index) => [result, needs[index]]));
+    const { text } = await run(session, { tail: session.user("next"), room, scores });
+    return needs.map((_, index) => {
+        const letter = String.fromCharCode(65 + index);
+        return text.includes(letter.repeat(length)) ? "whole" : text.includes(letter.repeat(300)) ? "excerpt" : "cut";
+    });
+}
+
+test("tool text of little worth is left out although there is room, once half of the room is used", async (t) => {
+    const needed = { needed: 0.9 };
+    const low = { needed: 0.1 };
+    assert.deepEqual(await keptOf(t, [needed, needed, needed, low, low], { room: 11_000 }), ["whole", "whole", "whole", "cut", "cut"]);
+    assert.deepEqual(await keptOf(t, [needed, needed, needed, { needed: 0.25 }, low], { room: 11_000 }), ["whole", "whole", "whole", "whole", "cut"]);
+    // A known fact makes an excerpt worth its room, but not the rest of the text.
+    assert.deepEqual(await keptOf(t, [needed, needed, needed, { needed: 0.05, gist: 0.9 }, low], { room: 11_000 }), ["whole", "whole", "whole", "excerpt", "cut"]);
+});
+
+test("when all scores are low, the best tool text still fills half of the room", async (t) => {
+    const needs = [0.03, 0.08, 0.04, 0.09, 0.07, 0.03].map((needed) => ({ needed }));
+    assert.deepEqual(await keptOf(t, needs, { room: 9_000 }), ["cut", "whole", "cut", "whole", "whole", "cut"]);
+});
+
+test("a message comes back whatever it is worth when there is room for it", async (t) => {
+    const session = createSession(t);
+    session.assistant("A".repeat(450));
+    const large = session.assistant("B".repeat(2_500));
+    session.tool("bash", {}, "d".repeat(300));
+    // The excerpt of the large message takes more than half of what the cuts leave over.
+    const { text } = await run(session, { tail: session.user("next"), room: 1_250, scores: { [large]: { needed: 0.5 } } });
+    assert.ok(text.includes("A".repeat(450)) && !text.includes("B".repeat(2_500)));
 });
 
 test("a cut tool input keeps its first 200 characters", async (t) => {
@@ -220,24 +316,7 @@ test("a cut tool input keeps its first 200 characters", async (t) => {
     const write = session.tool("write", args, "ok", { text: "Writing." });
     const { text, archive } = await run(session, { tail: session.user("next"), room: 700, scores: { [write.call]: { needed: 0.1, gist: 0.6 } } });
     const body = JSON.stringify(args);
-    assert.ok(text.includes(`[tool_use: write ${body.slice(0, 200)}… (${body.length - 200} more chars; ${L(lineOf(archive, `[call ${write.call}]`))})]\n[tool_result] ok`));
-});
-
-test("older assistant messages are shortened only as far as needed and only with a net saving", async (t) => {
-    const session = createSession(t);
-    session.user("go");
-    session.assistant("s".repeat(205));
-    session.assistant("A".repeat(1_000));
-    session.assistant("B".repeat(1_000));
-    const dead = session.tool("bash", { command: "ls" }, "d".repeat(300));
-    const tail = session.user("next");
-    const archive = buildArchive(session.entries()).text;
-    const expected = [
-        "[user] go", `[assistant] ${"s".repeat(205)}`,
-        `[assistant] ${"A".repeat(200)}… (800 more chars; ${L(lineOf(archive, "A".repeat(1_000)))})`,
-        `[assistant] ${"B".repeat(1_000)}`, `[… 1 tool call omitted (bash); ${pairRange(archive, dead)} …]`,
-    ].join("\n");
-    assert.equal((await run(session, { tail, room: expected.length })).text, expected);
+    assert.ok(text.includes(`[tool_use: write ${body.slice(0, 200)}\n[… lines 1–1 omitted (${body.length - 200} chars); ${L(lineOf(archive, `[call ${write.call}]`))} …]]\n[tool_result] ok`));
 });
 
 test("cuts never split a surrogate pair and their notes count what is left out", async (t) => {
@@ -255,14 +334,14 @@ test("cuts never split a surrogate pair and their notes count what is left out",
     const args = { pp: pairs };
     const write = written.tool("write", args, "ok");
     const body = JSON.stringify(args);
-    const input = await run(written, { tail: written.user("next"), room: 700, scores: { [write.call]: scored } });
-    assert.ok(input.text.includes(`[tool_use: write ${body.slice(0, 199)}… (${body.length - 199} more chars; `));
+    const input = await run(written, { tail: written.user("next"), room: 600, scores: { [write.call]: scored } });
+    assert.ok(input.text.includes(`[tool_use: write ${body.slice(0, 199)}\n[… lines 1–1 omitted (${body.length - 199} chars); `));
 
     const spoken = createSession(t);
     spoken.assistant(`x${pairs}`);
     spoken.tool("bash", {}, "d".repeat(300));
     const { text } = await run(spoken, { tail: spoken.user("next"), room: 500 });
-    assert.ok(text.startsWith(`[assistant] x${"😀".repeat(99)}… (1802 more chars; `));
+    assert.ok(text.startsWith(`[assistant] x${"😀".repeat(99)}\n[… lines 1–1 omitted (1802 chars); `));
     for (const result of [excerpt.text, input.text, text]) assert.ok(result.isWellFormed());
 });
 
@@ -297,89 +376,159 @@ test("nothing is reported when no piece is cut or nothing can be scored", async 
     session.tool("read", { path: "b" }, "b".repeat(300));
     const kept = await run(session, { tail: session.user("last"), decide: () => ({ needed: 1 }) });
     assert.equal(kept.kind, "nothing");
-    assert.equal(kept.requests.length, 1);
+    assert.equal(kept.requests.length, 2);
 });
 
-/** The only non-slice question names the competing output. Slice IDs and wording are opaque. */
-async function scoredSlices(session, other, slices, competing, room) {
-    let index = 0;
-    const result = await run(session, {
-        tail: session.user("next"), window: 8_000, room,
-        decide: ({ instructions }) => instructions.includes(`tool output ${other.result}`) ? competing : slices[index++] ?? { dead: 1 },
-    });
-    assert.ok(index >= slices.length, "each scripted slice was scored");
-    return result;
-}
+test("the parts of an input are kept, excerpted and cut on their own", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const args = { path: "a.ts", content: "ABCDE".split("").map((letter) => letter.repeat(2_000)).join("") };
+    const body = JSON.stringify(args);
+    const write = session.tool("write", args, "ok");
+    const tail = session.user("next");
+    const line = L(lineOf(buildArchive(session.entries()).text, `[call ${write.call}]`));
+    const note = (chars) => `[… lines 1–1 omitted (${chars} chars); ${line} …]`;
+    const expected = [
+        `[user] go\n[tool_use: write ${body.slice(0, 200)}`, note(1_800),
+        body.slice(2_000, 4_000),
+        body.slice(4_000, 4_300), note(1_400), body.slice(5_700, 6_000),
+        `${note(body.length - 6_000)}]`, "[tool_result] ok",
+    ].join("\n");
+    const scores = { [`${write.call}.2`]: { needed: 0.9 }, [`${write.call}.3`]: { needed: 0.3, gist: 0.3 }, [`${write.call}.5`]: { needed: 0.4 } };
+    const { text, units } = await run(session, { tail, room: expected.length, scores });
+    assert.deepEqual(units, [1, 2, 3, 4, 5, 6].map((n) => `${write.call}.${n}`));
+    assert.equal(text, expected);
+    assert.ok(!(await run(session, { tail, room: expected.length - 1, scores })).text.includes(note(1_400)));
+});
 
-test("an input scored in slices takes the highest probabilities, not their sum across slices", async (t) => {
-    for (const [slices, kept] of [
-        [[{ needed: 0.45 }, { gist: 0.45 }], false],
-        [[{ needed: 0.1, gist: 0.1 }, { gist: 0.5 }], true],
-    ]) {
+test("a part whose exact text is not needed stays cut beside a needed part while space remains", async (t) => {
+    const session = createSession(t);
+    const args = { content: "W".repeat(500) };
+    const other = { command: "C".repeat(500) };
+    const wrote = session.tool("write", args, "A".repeat(600));
+    const ran = session.tool("bash", other, "B".repeat(600));
+    const read = session.tool("read", {}, lines(60, "READ"));
+    const scores = { [wrote.call]: { needed: 0.6 }, [wrote.result]: { needed: 0.01, gist: 0.9 }, [ran.result]: { needed: 0.1 }, [`${read.result}.2`]: { needed: 1 }, [`${read.result}.3`]: { needed: 0.01, gist: 0.2 } };
+    const { text } = await run(session, { tail: session.user("next"), scores });
+    const body = JSON.stringify(args);
+    const command = JSON.stringify(other);
+    assert.ok(text.includes(`[tool_use: write ${body}]\n[tool_result] [… lines 1–1 omitted (600 chars); `));
+    assert.ok(text.includes(`[tool_use: bash ${command.slice(0, 200)}\n[… lines 1–1 omitted (${command.length - 200} chars); `));
+    assert.ok(text.includes(`[tool_result] ${"B".repeat(600)}\n[tool_use: read {}]`));
+    assert.ok(text.includes(lines(20, "READ", 21)) && !text.includes("001 READ") && !text.includes("041 READ"));
+});
+
+test("a cut that saves nothing is not made", async (t) => {
+    const session = createSession(t);
+    const args = { q: "x".repeat(235) };
+    const call = session.tool("bash", args, "y".repeat(300));
+    assert.equal((await run(session, { tail: session.user("next"), scores: { [call.result]: { needed: 1 } } })).kind, "nothing");
+    const spoken = createSession(t);
+    spoken.assistant("s".repeat(245));
+    spoken.tool("bash", {}, "d".repeat(300));
+    const tail = spoken.user("next");
+    assert.ok((await run(spoken, { tail })).text.startsWith(`[assistant] ${"s".repeat(245)}\n`));
+    assert.equal((await run(spoken, { tail, room: 300 })).kind, "over-limit");
+});
+
+test("assistant texts are cut by score, lowest first, and only as far as needed", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const early = session.assistant("A".repeat(1_000));
+    const middle = session.assistant(lines(60, "MIDDLE"));
+    const late = session.assistant("C".repeat(1_000));
+    const dead = session.tool("bash", { command: "ls" }, "d".repeat(300));
+    const tail = session.user("next");
+    const archive = buildArchive(session.entries()).text;
+    const at = (text) => lineOf(archive, text);
+    const expected = [
+        "[user] go", `[assistant] ${"A".repeat(1_000)}`,
+        `[assistant] ${lines(20, "MIDDLE")}`,
+        `[… lines 21–40 omitted (1999 chars); ${L(at("021 MIDDLE"), at("040 MIDDLE"))} …]`,
+        lines(20, "MIDDLE", 41),
+        `[assistant] ${"C".repeat(200)}`, `[… lines 1–1 omitted (800 chars); ${L(at("CCC"))} …]`,
+        `[… 1 tool call omitted (bash); ${pairRange(archive, dead)} …]`,
+    ].join("\n");
+    const scores = { [early]: { needed: 0.4 }, [`${middle}.1`]: { needed: 0.3 }, [`${middle}.2`]: { needed: 0.1 }, [`${middle}.3`]: { gist: 0.3 }, [late]: { needed: 0.2 } };
+    assert.equal((await run(session, { tail, room: expected.length, scores })).text, expected);
+    const { text } = await run(session, { tail, scores });
+    for (const kept of ["A".repeat(1_000), lines(60, "MIDDLE"), "C".repeat(1_000)]) assert.ok(text.includes(kept), "without a need for space no score cuts a message");
+});
+
+test("a cut message gets space back before a tool output with a higher score", async (t) => {
+    const session = createSession(t);
+    const large = session.assistant("L".repeat(2_500));
+    const small = session.assistant("S".repeat(1_000));
+    const read = session.tool("read", {}, "R".repeat(900));
+    const scores = { [large]: { needed: 0.3 }, [small]: { needed: 0.2 }, [read.result]: { needed: 1 } };
+    // Both messages have to be cut. The space that this leaves over goes to excerpts of them.
+    const { text } = await run(session, { tail: session.user("next"), room: 1_600, scores });
+    for (const letter of ["L", "S"]) assert.equal(text.split(letter.repeat(300)).length, 3, `${letter} is an excerpt`);
+    assert.ok(!text.includes("R".repeat(300)));
+});
+
+test("extension messages and branch summaries are labeled, scored and cut like assistant texts, user messages are not", async (t) => {
+    const session = createSession(t);
+    session.user("U".repeat(1_000));
+    const extension = session.custom("notes", "E".repeat(1_000));
+    const branch = session.manager.branchWithSummary(session.manager.getLeafId(), "B".repeat(1_000));
+    const tail = session.user("next");
+    const { text, units, requests, archive } = await run(session, { tail, room: 1_700 });
+    assert.deepEqual(units, [extension, branch]);
+    const note = (body) => `[… lines 1–1 omitted (800 chars); ${L(lineOf(archive, body))} …]`;
+    assert.equal(text, [
+        `[user] ${"U".repeat(1_000)}`, `[extension message] ${"E".repeat(200)}`, note("EEE"), `[summary of a left branch] ${"B".repeat(200)}`, note("BBB"),
+    ].join("\n"));
+    assert.ok(requests[0].state.includes(`[extension message ${extension}] EEE`));
+    assert.ok(requests[0].state.includes(`[summary of a left branch ${branch}]\nBBB`));
+    assert.equal((await run(session, { tail })).kind, "nothing");
+});
+
+test("a piece without a score takes space before pieces with one", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const older = session.tool("read", { path: "a" }, "A".repeat(2_000));
+    const newer = session.tool("read", { path: "b" }, "B".repeat(2_000));
+    const options = { tail: session.user("next"), room: 2_500, scores: { [older.result]: { needed: 0.6 }, [newer.result]: { needed: 0.9 } } };
+    const scored = await run(session, options);
+    assert.ok(scored.text.includes("B".repeat(2_000)) && !scored.text.includes("A".repeat(2_000)));
+    const partly = await run(session, { ...options, unanswered: (question) => unitOf(question) === older.result });
+    assert.ok(partly.text.includes("A".repeat(2_000)) && !partly.text.includes("B".repeat(2_000)));
+});
+
+test("superseded text is cut without a question but stays in the request", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    const older = session.tool("bash", { command: "cat a" }, "A".repeat(300));
+    const newer = session.tool("bash", { command: "cat a b" }, `${"A".repeat(300)}\n${"B".repeat(300)}`);
+    const { text, units, requests, archive } = await run(session, { tail: session.user("next"), decide: () => ({ needed: 1 }) });
+    assert.deepEqual(units, [newer.result]);
+    assert.ok(requests[0].state.includes(`[output ${older.result}] bash\n${"A".repeat(300)}`));
+    assert.ok(text.startsWith(`[user] go\n[… 1 tool call omitted (bash); ${pairRange(archive, older)} …]\n[tool_use: bash`));
+    assert.ok(text.includes("B".repeat(300)));
+});
+
+test("copies of text in the unchanged tail are cut without any request", async (t) => {
+    const session = createSession(t);
+    session.user("go");
+    session.tool("read", { path: "a" }, "A".repeat(300));
+    const tail = session.user("next");
+    session.tool("read", { path: "a" }, "A".repeat(300));
+    const { text, requests } = await run(session, { tail });
+    assert.equal(requests.length, 0);
+    assert.match(text, /^\[user\] go\n\[… 1 tool call omitted \(read\); .* …\]$/);
+});
+
+test("of about equally needed outputs a file read gives way to one that cannot be fetched again", async (t) => {
+    for (const [needed, kept] of [[0.93, "F"], [0.8, "R"]]) {
         const session = createSession(t);
         session.user("go");
-        session.tool("write", { content: "w".repeat(30_000) }, "ok", { text: "Writing." });
-        const other = session.tool("bash", { command: "ls" }, "d".repeat(300));
-        const { text } = await scoredSlices(session, other, slices, { dead: 1 }, 40_000);
-        assert.equal(text.includes(`[tool_use: write {"content":"${"w".repeat(30_000)}"}]`), kept);
-        assert.equal(text.includes("tool call omitted (write)") || text.includes("(write, bash)"), !kept);
+        const failure = session.tool("bash", { command: "npm test" }, "F".repeat(900), { text: "One." });
+        const read = session.tool("read", { path: "a" }, "R".repeat(900), { text: "Two." });
+        const scores = { [failure.result]: { needed }, [read.result]: { needed: 0.94 } };
+        const { text } = await run(session, { tail: session.user("next"), room: 1_300, scores });
+        assert.deepEqual(["F", "R"].filter((letter) => text.includes(letter.repeat(900))), [kept]);
     }
-});
-
-test("sliced inputs compete for whole-unit space by maximum exact probability", async (t) => {
-    // Maximum exact is 0.8, not the sum (0.9) or the maximum combined score (0.95).
-    const slices = [{ needed: 0.1, gist: 0.85 }, { needed: 0.8 }];
-    for (const [needed, keepInput] of [[0.65, true], [0.85, false]]) {
-        const session = createSession(t);
-        const args = { content: "W".repeat(30_000) };
-        session.tool("write", args, "ok");
-        const other = session.tool("read", {}, "R".repeat(2_500));
-        const { text } = await scoredSlices(session, other, slices, { needed }, 31_000);
-        assert.equal(text.includes(`[tool_use: write ${JSON.stringify(args)}]`), keepInput);
-        assert.equal(text.includes("R".repeat(2_500)), !keepInput);
-    }
-});
-
-test("a sliced input's highest combined probability is capped before squeeze ordering", async (t) => {
-    // The older write ties a 1.0 read at the cap. Below the cap its maximum combined score is 0.8, not 0.6 + 0.7.
-    for (const [slices, needed, squeezed] of [
-        [[{ needed: 0.8 }, { needed: 0.6, gist: 0.9 }], 1, "write"],
-        [[{ needed: 0.6 }, { needed: 0.1, gist: 0.7 }], 0.9, "write"],
-        [[{ needed: 0.6 }, { needed: 0.1, gist: 0.7 }], 0.7, "read"],
-    ]) {
-        const session = createSession(t);
-        session.tool("write", { content: "W".repeat(30_000) }, "ok");
-        const other = session.tool("read", { path: "x".repeat(180) }, "R".repeat(800));
-        const { text } = await scoredSlices(session, other, slices, { needed }, 400);
-        assert.ok(text.includes(`1 tool call omitted (${squeezed})`));
-        assert.ok(text.includes(squeezed === "write" ? "[tool_use: read " : "[tool_use: write "));
-    }
-});
-
-test("pieces cut earlier keep their exact scores, are not asked about and stay hidden, even when restored", async (t) => {
-    const session = createSession(t);
-    session.user("go");
-    const read = session.tool("read", { path: "a" }, lines(60, "PRIOR"), { text: "Reading." });
-    const dead = session.tool("bash", { command: "ls" }, "d".repeat(300));
-    const earlier = { [`${read.result}.2`]: [1 / 3, 0.123456789] };
-    const scores = { [`${read.result}.1`]: { needed: 1 }, [`${read.result}.3`]: { needed: 1 } };
-    const { text, cut, requests, units } = await run(session, { tail: session.user("next"), scores, prior: earlier });
-    assert.deepEqual(units.sort(), [`${read.result}.1`, `${read.result}.3`, dead.result].sort());
-    for (const { state } of requests) {
-        assert.ok(!state.includes("021 PRIOR") && !state.includes("040 PRIOR"));
-        assert.match(state, /\[… cut at an earlier compaction: \d+ chars not shown …\]/);
-    }
-    assert.ok(text.includes(`[tool_result] ${lines(60, "PRIOR")}\n`), "the piece is restored from the original text");
-    assert.deepEqual(cut, { ...earlier, [`${dead.result}.1`]: [0, 0] });
-});
-
-test("no request is sent when every piece has an earlier score", async (t) => {
-    const session = createSession(t);
-    session.user("go");
-    const { result } = session.tool("read", { path: "a" }, "a".repeat(300));
-    const { kind, requests } = await run(session, { tail: session.user("next"), prior: { [`${result}.1`]: [0.1, 0.1] } });
-    assert.equal(kind, "trimmed");
-    assert.equal(requests.length, 0);
 });
 
 test("/compact instructions are read by the decision model but never added to the text", async (t) => {
@@ -429,7 +578,7 @@ test("harness lines are left out and do not end a note", async (t) => {
     const { text, requests, archive } = await run(session, { tail: session.user("next") });
     const start = lineOf(archive, `[call ${first.call}]`);
     // The range runs over the harness line between the two calls.
-    assert.equal(text, `[user] go\n[… 2 tool calls omitted (read, bash); ${L(start, start + 6)} …]\n[user] from an extension`);
+    assert.equal(text, `[user] go\n[… 2 tool calls omitted (read, bash); ${L(start, start + 6)} …]\n[extension message] from an extension`);
     assert.ok(!requests[0].state.includes("[harness]"));
     assert.ok(requests[0].state.includes("from an extension"));
 });
@@ -490,14 +639,14 @@ test("selecting alternating parts does not rescan every output run per change", 
     const transcript = readBranch(session.branch(), buildArchive(session.entries()));
     const item = transcript.entries.at(-1).items[0];
     let reads = 0;
-    const prior = Object.fromEntries(item.parts.map(({ id }, index) => [id, [index % 2, 0]]));
+    const scores = Object.fromEntries(item.parts.map(({ id }, index) => [id, { needed: index % 2, gist: 0 }]));
     item.parts = new Proxy(item.parts, {
         get(parts, key) {
             if (typeof key === "string" && /^\d+$/.test(key)) reads++;
             return parts[key];
         },
     });
-    const outcome = await prune({ transcript, tail: 2, prior, room: 207_000, modelId: DECISION_MODEL, window: 262_144, ask: assert.fail });
+    const outcome = await prune({ transcript, tail: 2, room: 207_000, modelId: DECISION_MODEL, window: 262_144, ask: async () => scores });
     assert.equal(outcome.kind, "trimmed");
     assert.ok(outcome.text.includes("2000 chars") && outcome.text.length <= 207_000);
     assert.ok(reads < 100 * item.parts.length, `${reads} accesses for ${result}`);

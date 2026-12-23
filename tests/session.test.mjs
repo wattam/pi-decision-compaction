@@ -5,14 +5,14 @@ import test from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import extension from "../index.ts";
-import { answers, DECISION_MODEL, decisionModel, lines, resultOf, workspace } from "./helpers.mjs";
+import { answers, DECISION_MODEL, decisionModel, lines, resultOf, usageOf, workspace } from "./helpers.mjs";
 
 const TRIGGER = 20_000;
 const OUTPUTS = { large: lines(600, "LARGE"), small: lines(200, "SMALL") };
 const OUTPUT_TOKENS = 1_000;
 
 /** A real Pi session with the extension, a scripted chat model and a fake decision model. Nothing uses the network. */
-async function startPi(t, { decide = () => ({ dead: 1 }), failure, hold, reserveTokens = 1_000, enabled = true, keepShare = 0.6, manager } = {}) {
+async function startPi(t, { decide = () => ({ dead: 1 }), failure, usage, hold, reserveTokens = 1_000, enabled = true, keepShare = 0.6, manager } = {}) {
     const { dir, agentDir } = workspace(t);
     const cwd = join(dir, "project");
     mkdirSync(cwd);
@@ -38,7 +38,7 @@ async function startPi(t, { decide = () => ({ dead: 1 }), failure, hold, reserve
         async classify(model, context) {
             scoring.push(context.state.session);
             await hold?.();
-            return failure ? resultOf(model, {}, { stopReason: "error", errorMessage: failure }) : resultOf(model, answers(context.questions, decide));
+            return failure ? resultOf(model, {}, { stopReason: "error", errorMessage: failure, usage }) : resultOf(model, answers(context.questions, decide), { usage });
         },
     });
     const sessionManager = manager?.(dir) ?? SessionManager.create(cwd, join(dir, "sessions"));
@@ -124,11 +124,30 @@ test("compaction in the middle of a task keeps the task running on the trimmed s
 test("a failed scoring request does not stop the task either", async (t) => {
     const pi = await startPi(t, { failure: "HTTP 429" });
     const requests = await pi.prompt("Find the bug.", call("large"), call("small"), reply("PI SUMMARY"), reply("Fixed."));
-    assert.equal(pi.scoring.length, 1);
+    assert.equal(pi.scoring.length, 2);
     assert.equal(kindOf(pi.compactions[0]), "pi");
     assert.ok(requests[3].includes("PI SUMMARY") && !requests[3].includes("300 LARGE"));
     assert.equal(pi.session.getLastAssistantText(), "Fixed.");
     assert.deepEqual(pi.chat, ["redraw", "notice"]);
+});
+
+test("Pi's session cost counts the decision model after a compaction, a fallback and /compact", async (t) => {
+    const usage = usageOf({ input: 100, cost: 0.25 });
+    for (const failure of [undefined, "HTTP 429"]) {
+        const pi = await startPi(t, { failure, usage });
+        const summary = failure ? [reply("PI SUMMARY")] : [];
+        await pi.prompt("Find the bug.", call("large"), call("small"), ...summary, reply("Fixed."));
+        assert.equal(pi.scoring.length, 2);
+        assert.equal(pi.session.getSessionStats().cost, 0.5);
+        await pi.prompt("Again.", call("small"), reply("Done."));
+        // Pi can ask for a summary of the history and one of the split turn.
+        pi.respond(...summary, ...summary);
+        await pi.session.compact();
+        assert.equal(pi.scoring.length, 4);
+        assert.equal(pi.session.getSessionStats().cost, 1);
+        assert.equal(pi.compactions.length, 2);
+        await waitFor(() => pi.notices.length === (failure ? 2 : 0));
+    }
 });
 
 test("the failure warning of the last turn follows the redraw", async (t) => {
@@ -170,11 +189,11 @@ test("Escape during a turn-end compaction stops the task, and the next completed
     // Pi can still hand the aborted request to the provider, so the missing answer shows that the task stopped.
     assert.notEqual(pi.session.getLastAssistantText(), "Fixed.");
     assert.equal(pi.compactions.length, 0);
-    assert.equal(pi.scoring.length, 1);
+    assert.equal(pi.scoring.length, 2);
     await pi.prompt("Continue.", reply("Done."));
     assert.equal(pi.compactions.length, 1);
     assert.equal(kindOf(pi.compactions[0]), "decision");
-    assert.equal(pi.scoring.length, 2);
+    assert.equal(pi.scoring.length, 4);
     assert.deepEqual(pi.notices, []);
 });
 
@@ -228,7 +247,7 @@ for (const mode of ["decision", "fallback", "cancel"]) {
         const attempt = branch.find((entry) => entry.message?.stopReason === "error");
         assert.ok(attempt);
         assert.deepEqual(branch.filter(({ type }) => type === "context_edit").map(({ targetId, replacement }) => [targetId, replacement]), [[attempt.id, null]]);
-        assert.equal(pi.scoring.length, 1);
+        assert.equal(pi.scoring.length, mode === "cancel" ? 1 : 2);
         assert.ok(!pi.scoring[0].includes("FAILED ATTEMPT"));
         assert.equal(pi.events.length, 1);
         const [event] = pi.events;

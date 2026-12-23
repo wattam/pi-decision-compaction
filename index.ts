@@ -1,11 +1,14 @@
 import { isRecoverableLength } from "@earendil-works/pi-ai";
-import { estimateTokens, getLatestCompactionEntry, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { estimateTokens, getLatestCompactionEntry, type CompactionResult, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { contextTokens, showCompactionSizes } from "./compaction-message.ts";
-import { compactionLimits, contextWindowOf, DEFAULT_KEEP_SHARE, DEFAULT_TRIGGER_TOKENS, readSettings, resolveDecisionModel, resolveTrigger, type DecisionModel, type DecisionSettings } from "./config.ts";
-import { compactByDecision, type DecisionInput, type DecisionOutcome } from "./decision-compaction.ts";
-import { inheritFileOps, rebuildPreparation, runPiCompaction } from "./pi-compaction.ts";
+import { compactionLimits, contextWindowOf, DEFAULT_KEEP_SHARE, DEFAULT_TRIGGER_TOKENS, PROVIDER, readSettings, resolveDecisionModel, resolveTrigger, type DecisionModel, type DecisionSettings } from "./config.ts";
+import { compactByDecision, keptSize, type Attempt, type DecisionInput, type DecisionOutcome, type Fallback, type SavedDetails } from "./decision-compaction.ts";
+import { collectFileOps, inheritFileOps, rebuildPreparation, runPiCompaction } from "./pi-compaction.ts";
 import { registerRecall } from "./recall.ts";
 import type { StatusRequest } from "./status.ts";
+
+/** What `tryDecision` gives: a finished compaction, or the reason why Pi should compact instead. */
+type Decision = { kind: "aborted" } | { kind: "done"; compaction: Omit<CompactionResult, "tokensBefore"> } | { kind: "fallback"; fallback: Fallback };
 
 const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -72,19 +75,38 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         return { limits, trigger: resolveTrigger(contextWindowOf(ctx), limits.reserveTokens, settings.triggerTokens) };
     };
 
-    /** The decision model, when decision compaction can run in this session. */
-    const applicableModel = (ctx: ExtensionContext) => (ctx.sessionManager.getSessionFile() === undefined ? undefined : model);
+    const isSaved = (ctx: ExtensionContext) => ctx.sessionManager.getSessionFile() !== undefined;
 
-    const tryDecision = async (input: Omit<DecisionInput, "keepShare">): Promise<DecisionOutcome | "aborted"> => {
+    /** Counts the requests of an attempt that no compaction entry of this extension carries. */
+    const recordUsage = (attempt: Attempt | undefined, note: string) => {
+        if (attempt?.usage) pi.appendUsage({ kind: "decision_compaction", provider: PROVIDER, model: attempt.model, usage: attempt.usage, note });
+    };
+
+    const tryDecision = async (input: Omit<DecisionInput, "keepShare" | "model" | "attempt">): Promise<Decision> => {
+        const { ctx, signal } = input;
+        if (!model) return { kind: "fallback", fallback: { reason: "no usable decision model" } };
+        if (!isSaved(ctx)) return { kind: "fallback", fallback: { reason: "the session is not saved" } };
+        const attempt: Attempt = { model: model.id, requests: 0, durationMs: 0 };
+        const started = performance.now();
+        let outcome: DecisionOutcome;
         try {
-            const outcome = await compactByDecision({ ...input, keepShare: settings.keepShare });
-            return input.signal?.aborted ? "aborted" : outcome;
+            outcome = await compactByDecision({ ...input, model, keepShare: settings.keepShare, attempt });
         } catch (error) {
-            if (input.signal?.aborted) return "aborted";
-            pendingWarnings.push(`pi-decision-compaction: ${reasonOf(error)}; fell back to Pi compaction.`);
-            if (!input.ctx.hasUI) showWarnings(input.ctx);
-            return { kind: "none" };
+            outcome = { kind: "none", reason: reasonOf(error) };
+            if (!signal?.aborted) {
+                pendingWarnings.push(`pi-decision-compaction: ${outcome.reason}; fell back to Pi compaction.`);
+                if (!ctx.hasUI) showWarnings(ctx);
+            }
         }
+        attempt.durationMs = Math.round(performance.now() - started);
+        if (signal?.aborted) {
+            recordUsage(attempt, "cancelled");
+            return { kind: "aborted" };
+        }
+        if (outcome.kind === "none") return { kind: "fallback", fallback: { reason: outcome.reason, attempt } };
+        const { summary, firstKeptEntryId, files, archive } = outcome;
+        const decisionCompaction: SavedDetails = { version: 1, kind: "decision", archive, attempt };
+        return { kind: "done", compaction: { summary, firstKeptEntryId, usage: attempt.usage, details: { ...files, decisionCompaction } } };
     };
 
     pi.on("session_start", (_event, ctx) => {
@@ -117,29 +139,26 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         if (tokens < trigger) return;
 
         const { signal } = ctx;
-        const decisionModel = applicableModel(ctx);
-        if (decisionModel) {
-            const outcome = await tryDecision({ ctx, model: decisionModel, trigger, atTurnEnd: true, drafts: event.entries, signal });
-            if (outcome === "aborted") {
-                blocked = true;
-                return;
-            }
-            if (outcome.kind === "done") {
-                const { summary, firstKeptEntryId, details } = outcome;
-                return { entries: [...event.entries, { type: "compaction" as const, summary, firstKeptEntryId, details }] };
-            }
+        const decision = await tryDecision({ ctx, trigger, atTurnEnd: true, drafts: event.entries, signal });
+        if (decision.kind === "aborted") {
+            blocked = true;
+            return;
         }
+        if (decision.kind === "done") return { entries: [...event.entries, { type: "compaction" as const, ...decision.compaction }] };
+        const { fallback } = decision;
         try {
             const preparation = rebuildPreparation(ctx.sessionManager.getBranch(), event.entries, limits, tokens);
             if (!preparation) {
+                recordUsage(fallback.attempt, fallback.reason);
                 showWarnings(ctx);
                 return;
             }
-            const draft = await runPiCompaction(pi, ctx, preparation, signal);
+            const draft = await runPiCompaction(pi, ctx, preparation, signal, fallback);
             signal?.throwIfAborted();
             return { entries: [...event.entries, draft] };
         } catch (error) {
             blocked = true;
+            recordUsage(fallback.attempt, fallback.reason);
             showWarnings(ctx);
             if (!signal?.aborted) report(ctx, `pi-decision-compaction: Pi compaction failed: ${reasonOf(error)}`, "error");
         }
@@ -150,16 +169,14 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         const { tokensBefore } = preparation;
         const { trigger } = current(ctx);
         if (event.reason === "threshold" && (blocked || trigger === undefined || tokensBefore < trigger)) return { cancel: true };
-        const decisionModel = applicableModel(ctx);
-        if (trigger !== undefined && decisionModel) {
-            const outcome = await tryDecision({ ctx, model: decisionModel, trigger, atTurnEnd: false, drafts: [], instructions: event.customInstructions, signal });
-            if (outcome === "aborted") return { cancel: true };
-            if (outcome.kind === "done") {
-                const { summary, firstKeptEntryId, details } = outcome;
-                return { compaction: { summary, firstKeptEntryId, tokensBefore, details } };
-            }
+        if (trigger !== undefined) {
+            const decision = await tryDecision({ ctx, trigger, atTurnEnd: false, drafts: [], instructions: event.customInstructions, signal });
+            if (decision.kind === "aborted") return { cancel: true };
+            if (decision.kind === "done") return { compaction: { ...decision.compaction, tokensBefore } };
+            recordUsage(decision.fallback.attempt, decision.fallback.reason);
         }
-        // Pi goes on with its own compaction, whose preparation does not hold this extension's file lists.
+        // Pi goes on with its own compaction, whose preparation lacks the files of shell commands and this extension's file lists.
+        collectFileOps([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages], preparation.fileOps);
         inheritFileOps(event.branchEntries, preparation);
     });
 
@@ -186,7 +203,7 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         const { ctx, reply } = data as StatusRequest;
         const { limits, trigger } = current(ctx);
         const active = limits.enabled ? trigger : undefined;
-        if (applicableModel(ctx)) reply({ mode: "decision", trigger: active, limit: settings.keepShare * (active ?? 0) });
+        if (model && isSaved(ctx)) reply({ mode: "decision", trigger: active, limit: active === undefined ? 0 : keptSize(ctx, active, settings.keepShare).tokens });
         else reply({ mode: "pi", trigger: active });
     });
 }

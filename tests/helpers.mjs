@@ -11,8 +11,8 @@ export const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk
 export const image = { type: "image", data: PNG, mimeType: "image/png" };
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
 
-export function usageOf({ input = 0, output = 0, cost = 0 } = {}) {
-    return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output, cost: { ...NO_COST, total: cost } };
+export function usageOf({ input = 0, output = 0, cacheRead = 0, cacheWrite = 0, cost = 0 } = {}) {
+    return { input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite, cost: { ...NO_COST, total: cost } };
 }
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -45,6 +45,8 @@ export function createSession(t, { persisted = true } = {}) {
         ...paths,
         manager,
         archiveFile: join(paths.archiveDir, `${manager.getSessionId()}.txt`),
+        /** A system message of `chars` characters, without tools. */
+        system: (chars, extra = {}) => manager.appendMessage({ role: "system", content: "s".repeat(chars), timestamp: Date.now(), ...extra }),
         user: (content) => manager.appendMessage({ role: "user", content, timestamp: Date.now() }),
         assistant: (content, extra = {}) => manager.appendMessage({
             role: "assistant", content: typeof content === "string" ? [{ type: "text", text: content }] : content,
@@ -103,9 +105,9 @@ export function answers(questions, decide) {
     return Object.fromEntries(Object.entries(questions).map(([id, question]) => [id, answer(question, decide(question, id))]));
 }
 
-/** The part, output or call ID that a scoring question names. */
+/** The part, message, output or call ID that a scoring question names. */
 export function unitOf({ instructions }) {
-    const match = /\bpart (\S+) of tool output /.exec(instructions) ?? /\binput of tool call (\S+)/.exec(instructions) ?? /\btool output ([^\s:]+)/.exec(instructions);
+    const match = /\bpart (\S+) of /.exec(instructions) ?? /\b(?:input of tool call|tool output|assistant's message|extension message|left branch) ([^\s:]+)/.exec(instructions);
     assert.ok(match, `the question names a unit: ${instructions}`);
     return match[1];
 }
@@ -170,6 +172,8 @@ export function createHost(settings = {}) {
     const host = {
         settings: { decisionModel: DECISION_MODEL, ...settings },
         tools: new Map(),
+        /** Records given to `pi.appendUsage()`. */
+        usages: [],
         load(factory) {
             factory(host.pi);
             return host;
@@ -196,6 +200,7 @@ export function createHost(settings = {}) {
         events: createEventBus(),
         on: (name, handler) => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
         registerTool: (tool) => { host.tools.set(tool.name, tool); },
+        appendUsage: (record) => { host.usages.push(record); },
         getSettings: () => host.settings,
         getThinkingLevel: () => "off",
     };
@@ -274,7 +279,7 @@ export function lineOf(archiveText, text) {
     return found[0];
 }
 
-/** Six large outputs and a small last turn. With a 10,000-token trigger, all scores at 0 leave a result that fits. */
+/** Six large outputs and a small last turn. With a 15,000-token trigger, all scores at 0 leave a result that fits. */
 export function longSession(t, options) {
     const session = createSession(t, options);
     session.user("Fix the login bug.");
@@ -283,7 +288,7 @@ export function longSession(t, options) {
     return Object.assign(session, { tools, last });
 }
 
-export const SMALL_TRIGGER = { decisionCompaction: { triggerTokens: 10_000 } };
+export const SMALL_TRIGGER = { decisionCompaction: { triggerTokens: 15_000 } };
 
 /** Lets pending promise callbacks run without using `setTimeout`. */
 export async function settle() {
@@ -305,24 +310,21 @@ export async function promptly(pending) {
 
 /** Complete some work, then fail one request while its siblings ignore cancellation. */
 export function partialBatch(t, scores) {
+    const reason = "one request of the batch failed";
     const stalled = [];
     let successes = 0;
-    let failedId;
     const registry = createRegistry({
         async classify(model, { questions }, { signal }) {
             const index = registry.requests.length;
-            const given = answers(questions, () => scores);
             // Allow a scheduler working in pairs to finish its first pair before stalling a sibling.
             if (index === 2) await settle();
             if (index === 1 || (index === 2 && registry.requests.length === 2)) {
                 successes++;
-                return resultOf(model, given);
+                return resultOf(model, answers(questions, () => scores));
             }
             if (index === successes + 2) {
                 await settle();
-                failedId = Object.keys(questions)[0];
-                given[failedId].choice = "undeclared";
-                return resultOf(model, given);
+                return resultOf(model, {}, { stopReason: "error", errorMessage: reason });
             }
             return new Promise((_, reject) => stalled.push({ signal, reject }));
         },
@@ -333,10 +335,7 @@ export function partialBatch(t, scores) {
     t.after(release);
     return {
         registry,
-        get reason() {
-            assert.ok(failedId, "the invalid batch member ran");
-            return `the decision model returned no valid answer for ${failedId}`;
-        },
+        reason,
         async checkCancellation() {
             const count = registry.requests.length;
             assert.ok(stalled.length > 0);

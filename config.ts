@@ -3,7 +3,6 @@ import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@eare
 
 export const PROVIDER = "openrouter";
 export const MIN_CONTEXT_WINDOW = 262_144;
-export const CHARS_PER_TOKEN = 3;
 export const DEFAULT_TRIGGER_TOKENS = 200_000;
 export const DEFAULT_KEEP_SHARE = 0.35;
 

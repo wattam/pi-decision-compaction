@@ -1,10 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { writeArchive } from "./archive.ts";
-import { ask, DecisionRequestError, planRequests, type Scores } from "./classifier.ts";
+import { ask, DecisionRequestError, planRequests, type DecisionRequest, type Meter, type Scores } from "./classifier.ts";
 import type { DecisionModel } from "./config.ts";
-import { bashCallBody, bashResultBody, bodyText, branchSummaryBody, buildArchive, callBody, CHUNK, headEnd, pieces, readBranch, sliceText, type AgentMessage, type Item, type Transcript } from "./transcript.ts";
+import { bashCallBody, bashResultBody, bodyText, buildArchive, callBody, headEnd, itemName, readBranch, sliceText, type AgentMessage, type Item, type Transcript } from "./transcript.ts";
 
+const TOOL_NAME = "recall";
 /** Lowest probability of answering a question. */
 const RECALL_FLOOR = 0.2;
 const MAX_PASSAGES = 3;
@@ -34,41 +35,28 @@ const headOf = (text: string, limit: number) => text.slice(0, headEnd(text, limi
 
 function labelOf(item: Item, preview: string | undefined): string {
     switch (item.kind) {
-        case "user":
-            return `the user's message ${item.id}`;
-        case "text":
-            return `the assistant's message ${item.id}`;
         case "call":
             return `input of tool call ${item.id}, ${item.toolName}`;
         case "result":
             return `output ${item.id} of ${item.toolName}${preview ? ` ${preview}` : ""}`;
+        default:
+            return itemName(item);
     }
 }
 
-function splitItem(item: Item): { id: string; from: number; to: number; lines: [number, number]; archive: [number, number] }[] {
-    if (item.kind === "result") return item.parts;
-    // The archive does not hold the text of a replacement, so its pieces refer to the whole original entry.
-    const replaced = item.id.startsWith(`${item.entryId}@`);
-    const first = item.archive[0];
-    return pieces(item.body, CHUNK).map((piece, index) => ({
-        id: `${item.id}.p${index + 1}`, ...piece,
-        archive: replaced ? item.archive : [first + piece.lines[0] - 1, first + piece.lines[1] - 1],
-    }));
-}
-
-/** All text of the active branch in pieces that can be returned. */
+/** All text of the active branch in pieces that can be returned. Earlier recalls are left out: they only ask, or repeat other passages. */
 function passagesOf(transcript: Transcript): Passage[] {
     const passages: Passage[] = [];
     const inputs = new Map<string | undefined, string>();
     for (const { items, hidden } of transcript.entries) {
         if (hidden) continue;
         for (const item of items) {
+            if (item.toolName === TOOL_NAME) continue;
             if (item.kind === "call") inputs.set(item.callId, headOf(item.body, PREVIEW));
             const label = labelOf(item, inputs.get(item.callId));
             if (item.kind === "result") inputs.delete(item.callId);
-            const parts = splitItem(item);
-            const split = parts.length > 1;
-            for (const part of parts) {
+            const split = item.parts.length > 1;
+            for (const part of item.parts) {
                 const text = sliceText(item.body, part);
                 if (!text.trim()) continue;
                 passages.push({ id: part.id, label: split ? `${label}, its lines ${part.lines[0]}–${part.lines[1]}` : label, text, archive: part.archive, split });
@@ -78,9 +66,11 @@ function passagesOf(transcript: Transcript): Passage[] {
     return passages;
 }
 
-/** The passages whose full text is not in `have`. */
+/** The passages whose full text is not in `have`. Of passages with the same text, only the newest. */
 export function candidates(transcript: Transcript, have: string): Passage[] {
-    return passagesOf(transcript).filter(({ text }) => !have.includes(text.trim()));
+    const missing = passagesOf(transcript).filter(({ text }) => !have.includes(text.trim()));
+    const newest = new Map(missing.map((passage) => [passage.text, passage]));
+    return missing.filter((passage) => newest.get(passage.text) === passage);
 }
 
 /** The text that the model has in its context, in the form of the passages. */
@@ -101,8 +91,6 @@ export function contextText(messages: AgentMessage[]): string {
                 if (!message.excludeFromContext) texts.push(bashCallBody(message), bashResultBody(message));
                 break;
             case "branchSummary":
-                texts.push(branchSummaryBody(message.summary));
-                break;
             case "compactionSummary":
                 texts.push(message.summary);
                 break;
@@ -111,7 +99,7 @@ export function contextText(messages: AgentMessage[]): string {
     return texts.join("\n");
 }
 
-function planRecall(model: DecisionModel, transcript: Transcript, asked: Passage[], questions: string[]) {
+function planRecall(model: DecisionModel, transcript: Transcript, asked: Passage[], questions: string[]): DecisionRequest[] {
     const tag = "what the agent is asked now";
     const head = `<${tag}>\n${questions.map((question, index) => `Q${index + 1}. ${question}`).join("\n")}\n</${tag}>\n\n`;
     const criteria = Object.fromEntries([
@@ -125,7 +113,7 @@ function planRecall(model: DecisionModel, transcript: Transcript, asked: Passage
             + `Judge ${what} [passage ${id}]: which of the things asked now does it hold the answer to?`;
         return [id, { block: id, question: { type: "choice" as const, instructions, criteria } }];
     }));
-    return planRequests(model.id, model.contextWindow, head, blocks, about).requests;
+    return planRequests(model.id, model.contextWindow, head, blocks, about);
 }
 
 /** Selects passages in rounds of one rank per question. Both lists keep the order of `asked`, which is oldest first. */
@@ -133,7 +121,8 @@ function select(asked: Passage[], scores: Scores, count: number): { selected: Pa
     const selected = new Set<Passage>();
     const skipped = new Set<Passage>();
     const states = Array.from({ length: count }, (_, index) => {
-        const probability = ({ id }: Passage) => scores[id][`q${index + 1}`];
+        // A passage without a score is not returned.
+        const probability = ({ id }: Passage) => scores[id]?.[`q${index + 1}`] ?? 0;
         return { ranked: asked.filter((passage) => probability(passage) >= RECALL_FLOOR).sort((a, b) => probability(b) - probability(a)), taken: 0, room: QUESTION_CHARS };
     });
     const rounds = Math.max(...states.map(({ ranked }) => ranked.length));
@@ -166,7 +155,7 @@ function format(selected: Passage[], skipped: Passage[]): string {
 
 export function registerRecall(pi: ExtensionAPI, model: DecisionModel): void {
     pi.registerTool({
-        name: "recall",
+        name: TOOL_NAME,
         label: "Recall",
         description: "Ask the session archive. After a compaction, parts of the earlier session are cut from your context and a note marks each cut. "
             + "recall takes plain questions and returns the original passages of the earlier session that hold the answers, with their archive lines. "
@@ -192,12 +181,16 @@ export function registerRecall(pi: ExtensionAPI, model: DecisionModel): void {
             }
             const transcript = readBranch(sessionManager.getBranch(), archive);
             const asked = candidates(transcript, contextText(sessionManager.buildSessionProjection().messages));
+            const meter: Meter = { requests: 0 };
             let scores: Scores;
             try {
-                scores = await ask(modelRegistry, model, planRecall(model, transcript, asked, questions), signal);
+                scores = await ask(modelRegistry, model, planRecall(model, transcript, asked, questions), signal, meter);
             } catch (error) {
                 if (!(error instanceof DecisionRequestError)) throw error;
                 throw new Error(`recall failed: ${error.message}. The full session text is in ${path}; read it by line number.`);
+            } finally {
+                // A usage entry also counts failed calls, whose results cannot carry usage.
+                if (meter.usage) pi.appendUsage({ kind: TOOL_NAME, provider: model.provider, model: model.id, usage: meter.usage });
             }
             const { selected, skipped } = select(asked, scores, questions.length);
             return {

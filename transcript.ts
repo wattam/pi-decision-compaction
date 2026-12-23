@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
+import type { SystemMessage } from "@earendil-works/pi-ai";
 import { sessionEntryToContextMessages, type ContextEditableContent, type ContextEditEntry, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 
 export type AgentMessage = ReturnType<typeof sessionEntryToContextMessages>[number];
 type BashMessage = Extract<AgentMessage, { role: "bashExecution" }>;
 
-/** One piece of a tool output: `body.slice(from, to)`, its line end included. Lines and archive lines count from 1. */
+/** One piece of an item: `body.slice(from, to)`, its line end included. Lines and archive lines count from 1. */
 export interface Part {
     id: string;
     from: number;
@@ -15,12 +16,14 @@ export interface Part {
 
 export interface Item {
     id: string;
-    kind: "user" | "text" | "call" | "result";
+    /** `extension` is a message that an extension added, `branch` the summary of a branch that was left. */
+    kind: "user" | "text" | "extension" | "branch" | "call" | "result";
     entryId: string;
     /** Links a call and its result. */
     callId?: string;
     toolName?: string;
     body: string;
+    /** The whole body in order, at least one. */
     parts: Part[];
     archive: [number, number];
     /** Changes when archive lines of another branch lie between two items. */
@@ -127,39 +130,31 @@ export function bashResultBody(message: BashMessage): string {
     return texts.filter(Boolean).join("\n");
 }
 
-export function branchSummaryBody(summary: string): string {
-    return `[summary of a branch of this session that was left]\n${summary}`;
-}
-
 /** The items of one entry. They depend only on the entry. `buildArchive` fills in the archive ranges of the parts. */
 export function readEntry(entry: SessionEntry): Omit<Item, "archive" | "segment">[] {
     const { id } = entry;
-    const plain = (kind: "user" | "text", body: string) => ({ id, kind, entryId: id, body, parts: [] });
-    const call = (n: number, callId: string, toolName: string, body: string) => ({ id: `${id}.c${n}`, kind: "call" as const, entryId: id, callId, toolName, body, parts: [] });
-    const result = (callId: string, toolName: string, body: string) => ({
-        id, kind: "result" as const, entryId: id, callId, toolName, body,
-        parts: pieces(body, CHUNK).map((piece, index): Part => ({ id: `${id}.${index + 1}`, ...piece, archive: [0, 0] })),
+    const item = (kind: Item["kind"], body: string, itemId = id) => ({
+        id: itemId, kind, entryId: id, body,
+        parts: pieces(body, CHUNK).map((piece, index): Part => ({ id: `${itemId}.${index + 1}`, ...piece, archive: [0, 0] })),
     });
+    const call = (n: number, callId: string, toolName: string, body: string) => ({ ...item("call", body, `${id}.c${n}`), callId, toolName });
+    const result = (callId: string, toolName: string, body: string) => ({ ...item("result", body), callId, toolName });
+    const extension = (body: string) => (body.trim() ? [item("extension", body)] : []);
 
-    if (entry.type === "branch_summary") return [plain("user", branchSummaryBody(entry.summary))];
-    if (entry.type === "custom_message") {
-        const body = bodyText(entry.content);
-        return body.trim() ? [plain("user", body)] : [];
-    }
+    if (entry.type === "branch_summary") return [item("branch", entry.summary)];
+    if (entry.type === "custom_message") return extension(bodyText(entry.content));
     if (entry.type !== "message") return [];
     const { message } = entry;
     switch (message.role) {
         case "user":
-            return [plain("user", bodyText(message.content))];
-        case "custom": {
-            const body = bodyText(message.content);
-            return body.trim() ? [plain("user", body)] : [];
-        }
+            return [item("user", bodyText(message.content))];
+        case "custom":
+            return extension(bodyText(message.content));
         case "assistant": {
             const text = bodyText(message.content);
             const calls = (message.content ?? []).filter((block) => block.type === "toolCall");
             return [
-                ...(text.trim() ? [plain("text", text)] : []),
+                ...(text.trim() ? [item("text", text)] : []),
                 ...calls.map((block, index) => call(index + 1, block.id, block.name, callBody(block.arguments))),
             ];
         }
@@ -182,10 +177,32 @@ export function itemHeading(item: Pick<Item, "id" | "kind" | "toolName">): strin
             return `[user ${item.id}] `;
         case "text":
             return `[assistant ${item.id}] `;
+        case "extension":
+            return `[extension message ${item.id}] `;
+        case "branch":
+            return `[summary of a left branch ${item.id}]\n`;
         case "call":
             return `[call ${item.id}] ${item.toolName} `;
         case "result":
             return `[output ${item.id}] ${item.toolName}\n`;
+    }
+}
+
+/** Names an item in questions to the decision model. */
+export function itemName({ kind, id }: Item): string {
+    switch (kind) {
+        case "user":
+            return `the user's message ${id}`;
+        case "text":
+            return `the assistant's message ${id}`;
+        case "extension":
+            return `the extension message ${id}`;
+        case "branch":
+            return `the summary of a left branch ${id}`;
+        case "call":
+            return `the input of tool call ${id}`;
+        case "result":
+            return `tool output ${id}`;
     }
 }
 
@@ -218,7 +235,10 @@ export function buildArchive(entries: SessionEntry[]): Archive {
                 return { ...part, archive: append(sliceText(item.body, part)) };
             });
         } else {
-            append(itemHeading(item) + item.body);
+            const heading = itemHeading(item);
+            append(heading + item.body);
+            const first = heading.endsWith("\n") ? from + 1 : from;
+            parts = parts.map((part) => ({ ...part, archive: [first + part.lines[0] - 1, first + part.lines[1] - 1] }));
         }
         return { ...item, parts, archive: [from, lines.length], segment: 0 };
     };
@@ -314,4 +334,10 @@ export function messageChars(messages: AgentMessage[]): number {
         else chars += contentChars(message.content);
     }
     return chars;
+}
+
+/** Characters of a system prompt and its tool definitions. */
+export function systemChars({ content, sections = {}, toolsAdded }: SystemMessage): number {
+    const sectionChars = Object.values(sections).reduce((sum, section) => sum + (section?.length ?? 0), 0);
+    return contentChars(content) + sectionChars + (toolsAdded?.length ? JSON.stringify(toolsAdded).length : 0);
 }

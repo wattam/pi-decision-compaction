@@ -1,22 +1,46 @@
-import { sessionEntryToContextMessages, type ExtensionContext, type FileOperations, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage, type SystemMessage } from "@earendil-works/pi-ai";
+import { buildSessionProjection, sessionEntryToContextMessages, type ExtensionContext, type FileOperations, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { archivePath, writeArchive } from "./archive.ts";
-import { ask } from "./classifier.ts";
-import { CHARS_PER_TOKEN, type DecisionModel } from "./config.ts";
+import { ask, type Meter, type Scores } from "./classifier.ts";
+import type { DecisionModel } from "./config.ts";
 import { collectFileOps } from "./pi-compaction.ts";
-import { prune, type Cut } from "./prune.ts";
-import { buildArchive, editedBranch, messageChars, readBranch, type AgentMessage } from "./transcript.ts";
+import { prune } from "./prune.ts";
+import { buildArchive, editedBranch, messageChars, readBranch, systemChars, type AgentMessage } from "./transcript.ts";
 
 /** Share of the limit for the newest messages. */
 const TAIL_SHARE = 0.25;
 /** Characters kept free at `turn_end` for entries of later handlers. */
 const TURN_END_RESERVE = 500;
+/** Characters per token of the chat model without usable usage data. Below the usual 2.1 to 4, so that the kept size is rather too small. */
+const DEFAULT_DENSITY = 2;
+/** Plausible characters per token. */
+const MIN_DENSITY = 1;
+const MAX_DENSITY = 6;
 
 export interface OwnDetails {
     version: 1;
     kind: "decision" | "pi";
     archive?: string;
-    cut?: Cut;
 }
+/** Scores in the order of `labels`, by question ID. Questions without a valid answer are left out. */
+export interface SavedScores {
+    labels: string[];
+    byId: Record<string, number[]>;
+}
+/** What a run of the decision model did, saved for analysis. */
+export interface Attempt extends Meter {
+    model: string;
+    durationMs: number;
+    /** Missing when the requests did not succeed. */
+    scores?: SavedScores;
+}
+/** Why Pi compacts instead, and the attempt before it if there was one. */
+export interface Fallback {
+    reason: string;
+    attempt?: Attempt;
+}
+/** What is written to `details.decisionCompaction`. Only the fields of `OwnDetails` are read again. */
+export type SavedDetails = (OwnDetails & { kind: "decision"; attempt: Attempt }) | (OwnDetails & { kind: "pi" } & Fallback);
 export interface FileLists {
     readFiles: string[];
     modifiedFiles: string[];
@@ -30,10 +54,12 @@ export interface DecisionInput {
     drafts: SessionBoundaryDraft[];
     instructions?: string;
     signal: AbortSignal | undefined;
+    /** Filled in during the run, so that it is also complete after an error. */
+    attempt: Attempt;
 }
 export type DecisionOutcome =
-    | { kind: "none" }
-    | { kind: "done"; summary: string; firstKeptEntryId: string; details: FileLists & { decisionCompaction: OwnDetails } };
+    | { kind: "none"; reason: string }
+    | { kind: "done"; summary: string; firstKeptEntryId: string; files: FileLists; archive: string };
 
 export class ArchiveError extends Error {}
 
@@ -51,18 +77,20 @@ export function fileLists(details: unknown): FileLists {
     return { readFiles: strings(readFiles), modifiedFiles: strings(modifiedFiles) };
 }
 
-function isCut(value: unknown): value is Cut {
-    return isRecord(value) && Object.values(value).every((scores) => Array.isArray(scores) && scores.length === 2 && scores.every(Number.isFinite));
-}
-
 /** The details of a compaction made by this extension. */
 export function ownDetails(entry: SessionEntry): OwnDetails | undefined {
     if (entry.type !== "compaction" || !isRecord(entry.details) || !isRecord(entry.details.decisionCompaction)) return undefined;
-    const { version, kind, archive, cut } = entry.details.decisionCompaction;
+    const { version, kind, archive } = entry.details.decisionCompaction;
     if (version !== 1 || (kind !== "decision" && kind !== "pi")) return undefined;
     if (archive !== undefined && typeof archive !== "string") return undefined;
-    if (cut !== undefined && !isCut(cut)) return undefined;
-    return { version, kind, ...(archive === undefined ? {} : { archive }), ...(cut === undefined ? {} : { cut }) };
+    return { version, kind, ...(archive === undefined ? {} : { archive }) };
+}
+
+function savedScores(scores: Scores): SavedScores {
+    // All questions of a compaction have the same labels.
+    const labels = Object.keys(Object.values(scores)[0] ?? {});
+    const byId = Object.entries(scores).map(([id, given]) => [id, labels.map((label) => Math.round(given[label] * 1_000) / 1_000)]);
+    return { labels, byId: Object.fromEntries(byId) };
 }
 
 /** What one branch entry adds to the context, in the order of the transcript. */
@@ -138,7 +166,8 @@ export function fileSuffix({ readFiles, modifiedFiles }: FileLists): string {
 
 function formatSummary(text: string, archive: string, files: FileLists): string {
     const sections = [
-        "What follows is not a summary. It is the session before this point in its own words, cut to size: tool outputs and tool inputs that the remaining work no longer needs were taken out. "
+        "What follows is not a summary. It is the session before this point in its own words, cut to size: parts of tool outputs, tool inputs and, for lack of space, messages of the assistant and of extensions were taken out. "
+        + "The user's messages are complete. "
         + "A note in square brackets marks each cut and gives its lines in the session archive, where the full text still is.\n"
         + "To get something back, call the recall tool with plain questions. It returns the original passages that answer them. "
         + `The archive is the file ${archive}, readable by line number.`,
@@ -147,8 +176,63 @@ function formatSummary(text: string, archive: string, files: FileLists): string 
     return sections.join("\n\n") + fileSuffix(files);
 }
 
-/** Trims the session to `keepShare * trigger`. `none` means that Pi should compact instead. */
-export async function compactByDecision({ ctx, model, trigger, keepShare, atTurnEnd, drafts, instructions, signal }: DecisionInput): Promise<DecisionOutcome> {
+/** What the chat model's tokens hold, measured on the session. */
+export interface ChatEstimate {
+    charsPerToken: number;
+    /** Tokens of the system prompt and the tools. */
+    overhead: number;
+}
+
+/**
+ * Compares the context size that each response reports with the characters that were in its context, system prompt and tools included, and takes the
+ * median. Only responses of the newest model count, and only after the latest compaction or context edit, because older ones had another context.
+ * `keepsSystemMessages` tells whether the model gets later system messages in place. Otherwise Pi merges them into the first one.
+ */
+export function estimateChat(branch: SessionEntry[], keepsSystemMessages: boolean): ChatEstimate {
+    const changed = branch.findLastIndex(({ type }) => type === "compaction" || type === "context_edit");
+    const comparable = new Set(branch.slice(changed + 1).map(({ id }) => id));
+    const systems: SystemMessage[] = [];
+    const currentSystemChars = () => {
+        const current = getCurrentSystemMessage(systems);
+        return current ? systemChars(current) : 0;
+    };
+    let system = 0;
+    let conversation = 0;
+    const samples: { model: string; density: number }[] = [];
+    for (const { sourceEntry, messages } of buildSessionProjection(branch).entries) {
+        for (const message of messages) {
+            if (message.role === "system") {
+                systems.push(message);
+                system = keepsSystemMessages ? system + systemChars(message) : currentSystemChars();
+                continue;
+            }
+            if (message.role === "assistant" && comparable.has(sourceEntry.id) && message.stopReason !== "aborted" && message.stopReason !== "error") {
+                // The output is not part of the context that was sent. Pi reports cached tokens apart from `input`.
+                const { input, cacheRead, cacheWrite } = message.usage;
+                const tokens = input + cacheRead + cacheWrite;
+                if (tokens > 0) samples.push({ model: `${message.provider}/${message.model}`, density: (system + conversation) / tokens });
+            }
+            conversation += messageChars([message]);
+        }
+    }
+    const densities = samples.filter(({ model }) => model === samples.at(-1)?.model).map(({ density }) => density).sort((a, b) => a - b);
+    const middle = densities.length / 2;
+    const median = densities.length ? (densities[Math.ceil(middle) - 1] + densities[Math.floor(middle)]) / 2 : DEFAULT_DENSITY;
+    const charsPerToken = Math.min(MAX_DENSITY, Math.max(MIN_DENSITY, median));
+    return { charsPerToken, overhead: currentSystemChars() / charsPerToken };
+}
+
+/** The size that the conversation may keep: `keepShare` of the room that the trigger leaves beside the system prompt and the tools. */
+export function keptSize(ctx: ExtensionContext, trigger: number, keepShare: number): { tokens: number; chars: number } {
+    const compat = ctx.model?.compat;
+    const keepsSystemMessages = compat !== undefined && "supportsMidConvoSystemMessages" in compat && compat.supportsMidConvoSystemMessages === true;
+    const { charsPerToken, overhead } = estimateChat(ctx.sessionManager.getBranch(), keepsSystemMessages);
+    const tokens = Math.floor(keepShare * Math.max(0, trigger - overhead));
+    return { tokens, chars: Math.floor(tokens * charsPerToken) };
+}
+
+/** Trims the conversation to the size that `keptSize` allows. `none` means that Pi should compact instead. */
+export async function compactByDecision({ ctx, model, trigger, keepShare, atTurnEnd, drafts, instructions, signal, attempt }: DecisionInput): Promise<DecisionOutcome> {
     const { sessionManager, modelRegistry } = ctx;
     const branch = sessionManager.getBranch();
     const archive = buildArchive(sessionManager.getEntries());
@@ -156,32 +240,33 @@ export async function compactByDecision({ ctx, model, trigger, keepShare, atTurn
     // Both lists have one element per branch entry except compactions, so they share indexes.
     const entries = visibleEntries(branch, drafts);
 
-    const limit = Math.floor(keepShare * trigger * CHARS_PER_TOKEN);
+    const limit = keptSize(ctx, trigger, keepShare).chars;
     const draftChars = draftSize(drafts);
     const tail = findTail(entries, limit * TAIL_SHARE, draftChars);
-    if (tail === undefined || !transcript.entries.slice(0, tail).some(({ items }) => items.length > 0)) return { kind: "none" };
+    if (tail === undefined) return { kind: "none", reason: "no newest messages can stay unchanged" };
+    if (!transcript.entries.slice(0, tail).some(({ items }) => items.length > 0)) return { kind: "none", reason: "nothing is before the newest messages" };
 
     const sessionId = sessionManager.getSessionId();
     const path = archivePath(sessionId);
     const files = listFiles(entries.slice(0, tail));
     const tailChars = entries.slice(tail).reduce((sum, { chars }) => sum + chars, draftChars);
     const room = limit - (atTurnEnd ? TURN_END_RESERVE : 0) - tailChars - formatSummary("", path, files).length;
-    if (room <= 0) return { kind: "none" };
+    if (room <= 0) return { kind: "none", reason: "the newest messages leave no room" };
 
-    const prior = branch.map(ownDetails).filter((details) => details?.kind === "decision").at(-1)?.cut ?? {};
     const result = await prune({
-        transcript, tail, room, prior, instructions, window: model.contextWindow, modelId: model.id,
-        ask: (requests) => ask(modelRegistry, model, requests, signal),
+        transcript, tail, room, instructions, window: model.contextWindow, modelId: model.id,
+        async ask(requests) {
+            const scores = await ask(modelRegistry, model, requests, signal, attempt);
+            attempt.scores = savedScores(scores);
+            return scores;
+        },
     });
-    if (result.kind !== "trimmed") return { kind: "none" };
+    if (result.kind !== "trimmed") return { kind: "none", reason: result.kind === "nothing" ? "nothing would be cut" : "the result is over the limit" };
     signal?.throwIfAborted();
     try {
         writeArchive(sessionId, archive.text);
     } catch (error) {
         throw new ArchiveError(`the archive could not be written: ${error instanceof Error ? error.message : String(error)}`);
     }
-    return {
-        kind: "done", summary: formatSummary(result.text, path, files), firstKeptEntryId: entries[tail].id,
-        details: { ...files, decisionCompaction: { version: 1, kind: "decision", archive: path, cut: result.cut } },
-    };
+    return { kind: "done", summary: formatSummary(result.text, path, files), firstKeptEntryId: entries[tail].id, files, archive: path };
 }

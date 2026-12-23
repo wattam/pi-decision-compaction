@@ -1,7 +1,9 @@
-import type { ClassifierChoiceQuestion } from "@earendil-works/pi-ai";
-import { CHARS_PER_TOKEN, type DecisionModel, type ModelRegistry } from "./config.ts";
+import type { ClassifierChoiceQuestion, Usage } from "@earendil-works/pi-ai";
+import type { DecisionModel, ModelRegistry } from "./config.ts";
 import { headEnd } from "./transcript.ts";
 
+/** For the text sent to the decision model. The chat model's value is measured by `estimateChat`. */
+const CHARS_PER_TOKEN = 3;
 const WINDOW_SHARE = 0.9;
 const STATE_SHARE = 0.7;
 /** Share for outlines of the rest of the session when it is split. Taken from the share of the state. */
@@ -9,7 +11,12 @@ const OUTLINE_SHARE = 0.2;
 /** OpenRouter reports no question limit per model. This is the limit of `subquadratic/subq-snap-1.3`, the lowest found among models with a large enough window. */
 const MAX_QUESTIONS = 256;
 const MAX_PARALLEL = 8;
+/** Free OpenRouter models allow 20 requests per minute. Asking in both orders must not exceed it. */
+const MAX_REQUESTS_BOTH_ORDERS = 20;
+/** For one request including its retry. */
 const TIMEOUT_MS = 70_000;
+/** Largest share of all questions that may stay without a valid answer. */
+const MAX_UNANSWERED = 0.1;
 /** Smallest slice in characters to aim for. */
 const MIN_SLICE = 500;
 
@@ -22,11 +29,10 @@ export interface Outline {
     text: string;
     fromUser: boolean;
 }
-/** One piece of evidence. `input` holds the two parts of `text` for a tool input, which can be split into slices. */
+/** One piece of evidence. */
 export interface Block {
     id: string;
     text: string;
-    input?: { prefix: string; body: string };
     outline?: Outline;
 }
 export type Questions = Record<string, ClassifierChoiceQuestion>;
@@ -34,6 +40,13 @@ export type Scores = Record<string, Record<string, number>>;
 export interface DecisionRequest {
     state: string;
     questions: Questions;
+}
+/** Counts what requests cost, also when they fail. */
+export interface Meter {
+    /** Requests sent. A retry by pi-ai is not counted. */
+    requests: number;
+    /** Sum over the responses that report usage. */
+    usage?: Usage;
 }
 export class DecisionRequestError extends Error {}
 
@@ -151,13 +164,11 @@ function sliceEnd(text: string, from: number, room: number): number {
 /**
  * Divides blocks and questions into requests that fit 90% of the window with room for the answers.
  * Each question is in a request with its block. When the session is split, outlines stand for the blocks that a request does not hold.
- * `slices` maps a tool input that was split to its question IDs.
  */
 export function planRequests(
     modelId: string, window: number, head: string, blocks: Block[], questions: Map<string, { block: string; question: ClassifierChoiceQuestion }>,
-): { requests: DecisionRequest[]; slices: Map<string, string[]> } {
-    const slices = new Map<string, string[]>();
-    if (questions.size === 0) return { requests: [], slices };
+): DecisionRequest[] {
+    if (questions.size === 0) return [];
     const total = Math.floor(window * WINDOW_SHARE) * CHARS_PER_TOKEN;
     const stateTarget = Math.floor(total * STATE_SHARE);
     const outlines = rankOutlines(blocks);
@@ -173,42 +184,17 @@ export function planRequests(
         questionsOf.set(block, [...(questionsOf.get(block) ?? []), planQuestion(id, question)]);
     }
 
-    /** Splits a block that is too large for one request, when it can be split. */
+    /** Splits a block without questions that is too large. What does not fit beside a large head is left out. */
     const split = (block: Block, index: number): PlannedBlock[] => {
-        const asked = questionsOf.get(block.id) ?? [];
         const text = withoutMediaUrls(block.text);
-        const planned = planBlock(index, text, asked);
+        const planned = planBlock(index, text, questionsOf.get(block.id) ?? []);
+        if (planned.questions.length > 0 || fixed + planned.size <= groupTarget) return [planned];
         const parts: PlannedBlock[] = [];
-        if (asked.length === 0) {
-            if (fixed + planned.size <= groupTarget) return [planned];
-            // Nothing is asked about this text, so what does not fit beside a large head is left out.
-            const room = groupTarget - fixed;
-            for (let from = 0; room >= MIN_SLICE && from < text.length;) {
-                const to = sliceEnd(text, from, room);
-                parts.push(planBlock(index, text.slice(from, to), []));
-                from = to;
-            }
-            return parts;
-        }
-        if (!block.input || asked.every(({ size }) => fixed + planned.size + size <= total)) return [planned];
-        const prefix = withoutMediaUrls(block.input.prefix);
-        const body = withoutMediaUrls(block.input.body);
-        for (const { id, question } of asked) {
-            const ids: string[] = [];
-            for (let from = 0; from < body.length;) {
-                const sliceId = `${id}.s${ids.length + 1}`;
-                const heading = `${prefix}[slice ${sliceId}] `;
-                const sliceQuestion = planQuestion(sliceId, { ...question, instructions: `${question.instructions} Judge only slice ${sliceId} of it, the text after "[slice ${sliceId}]".` });
-                const used = fixed + escapedSize(heading);
-                const limit = total - sliceQuestion.size;
-                // A large head may push the state past its target, but never the request past its total.
-                const room = Math.max(Math.min(groupTarget, limit) - used, Math.min(MIN_SLICE, limit - used));
-                const to = sliceEnd(body, from, room);
-                parts.push(planBlock(index, heading + body.slice(from, to), [sliceQuestion]));
-                ids.push(sliceId);
-                from = to;
-            }
-            slices.set(id, ids);
+        const room = groupTarget - fixed;
+        for (let from = 0; room >= MIN_SLICE && from < text.length;) {
+            const to = sliceEnd(text, from, room);
+            parts.push(planBlock(index, text.slice(from, to), []));
+            from = to;
         }
         return parts;
     };
@@ -256,7 +242,7 @@ export function planRequests(
     const oneRequest = questions.size <= MAX_QUESTIONS && wholeSize + sizes.reduce((sum, size) => sum + size, 0) + questions.size - 1 <= total;
     // A state within its target is repeated whole, so only the questions are divided.
     const oneState = wholeSize <= stateTarget && sizes.every((size) => wholeSize + size <= total);
-    if (oneRequest || oneState) return { requests: pack(whole), slices };
+    if (oneRequest || oneState) return pack(whole);
 
     const groups: PlannedBlock[][] = [];
     let groupSize = Number.POSITIVE_INFINITY;
@@ -269,7 +255,38 @@ export function planRequests(
         groupSize += block.size + (group.length ? LINE_END : 0);
         group.push(block);
     }
-    return { requests: groups.flatMap(pack), slices };
+    return groups.flatMap(pack);
+}
+
+/**
+ * Adds every request with its questions in reversed order. In a long request the model overlooks some needed text, and which text depends on the order.
+ * `ask` returns the mean of both answers. When there are too many requests, each is sent once.
+ */
+export function inBothOrders(requests: DecisionRequest[]): DecisionRequest[] {
+    if (2 * requests.length > MAX_REQUESTS_BOTH_ORDERS) return requests;
+    return [...requests, ...requests.map(({ state, questions }) => ({ state, questions: Object.fromEntries(Object.entries(questions).reverse()) }))];
+}
+
+/** Pi's `combineUsage`, which is not exported. */
+export function combineUsage(first: Usage | undefined, second: Usage | undefined): Usage | undefined {
+    if (!first || !second) return first ?? second;
+    const optional = (["cacheWrite1h", "reasoning", "imageOutput"] as const).filter((key) => first[key] !== undefined || second[key] !== undefined);
+    return {
+        input: first.input + second.input,
+        output: first.output + second.output,
+        cacheRead: first.cacheRead + second.cacheRead,
+        cacheWrite: first.cacheWrite + second.cacheWrite,
+        ...Object.fromEntries(optional.map((key) => [key, (first[key] ?? 0) + (second[key] ?? 0)])),
+        totalTokens: first.totalTokens + second.totalTokens,
+        cost: {
+            input: first.cost.input + second.cost.input,
+            output: first.cost.output + second.cost.output,
+            cacheRead: first.cost.cacheRead + second.cost.cacheRead,
+            cacheWrite: first.cost.cacheWrite + second.cost.cacheWrite,
+            total: first.cost.total + second.cost.total,
+            totalFromProvider: first.cost.totalFromProvider === true && second.cost.totalFromProvider === true,
+        },
+    };
 }
 
 function isAnswer(answer: unknown, labels: string[]): answer is { probabilities: Record<string, number> } {
@@ -281,8 +298,11 @@ function isAnswer(answer: unknown, labels: string[]): answer is { probabilities:
     });
 }
 
-/** Sends one request once. The deadline also covers what the registry does before the transport starts. */
-async function send(registry: ModelRegistry, model: DecisionModel, request: DecisionRequest, signals: AbortSignal[]): Promise<Scores> {
+/**
+ * Sends one request and returns the valid answers. pi-ai retries it once after a transient error and waits as long as the server asks.
+ * The deadline also covers the retry and what the registry does before the transport starts.
+ */
+async function send(registry: ModelRegistry, model: DecisionModel, request: DecisionRequest, signals: AbortSignal[], meter: Meter): Promise<Scores> {
     const deadline = new AbortController();
     const signal = AbortSignal.any([...signals, deadline.signal]);
     signal.throwIfAborted();
@@ -290,16 +310,32 @@ async function send(registry: ModelRegistry, model: DecisionModel, request: Deci
     let stop = () => {};
     const stopped = new Promise<never>((_, reject) => { stop = () => reject(signal.reason); });
     signal.addEventListener("abort", stop);
+    /** The response as sent. pi-ai reports an error without any answers when a single one is missing or malformed. */
+    let received: { answers?: Record<string, unknown> } | null | undefined;
+    const fetchResponse: typeof fetch = async (...args) => {
+        try {
+            const response = await fetch(...args);
+            if (response.ok) received = await response.clone().json();
+            return response;
+        } catch (error) {
+            // pi-ai retries a network error only when it has these fields.
+            throw Object.assign(error as Error, { status: undefined, headers: undefined });
+        }
+    };
     try {
-        const pending = registry.classify(model, { state: { session: request.state }, questions: request.questions }, { signal, timeoutMs: TIMEOUT_MS, maxRetries: 0 });
+        const options = { signal, timeoutMs: TIMEOUT_MS, maxRetries: 1, fetch: fetchResponse };
+        meter.requests++;
+        const pending = registry.classify(model, { state: { session: request.state }, questions: request.questions }, options);
         // The race also handles a rejection that arrives after the request was given up.
         const result = await Promise.race([stopped, pending]);
-        if (result.stopReason !== "stop") throw new DecisionRequestError(result.errorMessage || `request ${result.stopReason}`);
-        return Object.fromEntries(Object.entries(request.questions).map(([id, { criteria }]) => {
-            const answer: unknown = result.answers[id];
+        // A response with an error can still be billed.
+        meter.usage = combineUsage(meter.usage, result.usage);
+        const given: Record<string, unknown> | undefined = result.stopReason === "stop" ? result.answers : received?.answers;
+        if (!given) throw new DecisionRequestError(result.errorMessage || `request ${result.stopReason}`);
+        return Object.fromEntries(Object.entries(request.questions).flatMap(([id, { criteria }]) => {
+            const answer = given[id];
             const labels = Object.keys(criteria);
-            if (!isAnswer(answer, labels)) throw new DecisionRequestError(`the decision model returned no valid answer for ${id}`);
-            return [id, Object.fromEntries(labels.map((label) => [label, answer.probabilities[label]]))];
+            return isAnswer(answer, labels) ? [[id, Object.fromEntries(labels.map((label) => [label, answer.probabilities[label]]))]] : [];
         }));
     } finally {
         clearTimeout(timer);
@@ -307,17 +343,34 @@ async function send(registry: ModelRegistry, model: DecisionModel, request: Deci
     }
 }
 
-/** Returns the probabilities by question ID. The first failure cancels all other requests and is the only one reported. */
-export async function ask(registry: ModelRegistry, model: DecisionModel, requests: DecisionRequest[], signal: AbortSignal | undefined): Promise<Scores> {
+/** The mean probability of each label. */
+function meanOf(answers: Record<string, number>[]): Record<string, number> {
+    return Object.fromEntries(Object.keys(answers[0]).map((label) => [label, answers.reduce((sum, answer) => sum + answer[label], 0) / answers.length]));
+}
+
+/**
+ * Returns the probabilities by question ID, as the mean when several requests ask the same question.
+ * Questions without a valid answer are left out, and too many missing answers are a failure.
+ * The first failure cancels all other requests and is the only one reported. `meter` is updated with each request.
+ */
+export async function ask(
+    registry: ModelRegistry, model: DecisionModel, requests: DecisionRequest[], signal: AbortSignal | undefined, meter: Meter = { requests: 0 },
+): Promise<Scores> {
     signal?.throwIfAborted();
     const batch = new AbortController();
     const signals = signal ? [batch.signal, signal] : [batch.signal];
-    const scores: Scores = {};
+    const answers: Record<string, Record<string, number>[]> = {};
+    const total = requests.reduce((sum, { questions }) => sum + Object.keys(questions).length, 0);
+    const unanswered: string[] = [];
     let next = 0;
     const work = async () => {
         while (next < requests.length && !batch.signal.aborted) {
             try {
-                Object.assign(scores, await send(registry, model, requests[next++], signals));
+                const request = requests[next++];
+                const given = await send(registry, model, request, signals, meter);
+                for (const [id, answer] of Object.entries(given)) (answers[id] ??= []).push(answer);
+                unanswered.push(...Object.keys(request.questions).filter((id) => !(id in given)));
+                if (unanswered.length / total > MAX_UNANSWERED) throw new DecisionRequestError(`the decision model returned no valid answer for ${unanswered[0]}`);
             } catch (error) {
                 batch.abort(error);
                 throw error;
@@ -331,5 +384,5 @@ export async function ask(registry: ModelRegistry, model: DecisionModel, request
         if (error instanceof DecisionRequestError) throw error;
         throw new DecisionRequestError(error instanceof Error ? error.message : String(error));
     }
-    return scores;
+    return Object.fromEntries(Object.entries(answers).map(([id, given]) => [id, meanOf(given)]));
 }
