@@ -6,7 +6,7 @@ Based on [Drexpactor](https://github.com/nace-ai/drexpactor) 0.3.1, commit `1afb
 
 ## Requirements
 
-- Pi (verified with 1.11.0).
+- Pi (verified with 1.12.0).
 - An OpenRouter credential and an OpenRouter classifier model with a context window of at least 262,144 tokens.
 
 ## Install
@@ -101,7 +101,7 @@ Custom messages with the type `harness` are treated as status lines. They are le
 
 ## Development
 
-Use Node.js 26 and Pi 1.11.0. Run from this package directory:
+Use Node.js 26 and Pi 1.12.0. Run from this package directory:
 
 ```sh
 npm ci
