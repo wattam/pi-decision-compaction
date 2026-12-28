@@ -38,10 +38,10 @@ test("the kept limit leaves out the system prompt and the tools", async (t: Test
     assert.deepEqual(await statusReplies(t, { session, settings }), [{ mode: "decision", trigger: 109_997, limit: 50_000 }]);
 });
 
-test("the status reports Pi compaction without a usable decision model or a saved session", async (t: TestContext): Promise<void> => {
+test("the status reports Pi compaction without a usable decision model, and decision compaction for an unsaved session", async (t: TestContext): Promise<void> => {
     const registry: TestRegistry = createRegistry({ model: decisionModel({ contextWindow: 65_536 }) });
     assert.deepEqual(await statusReplies(t, { registry }), [{ mode: "pi", trigger: 200_000 }]);
-    assert.deepEqual(await statusReplies(t, { persisted: false }), [{ mode: "pi", trigger: 200_000 }]);
+    assert.deepEqual(await statusReplies(t, { persisted: false }), [{ mode: "decision", trigger: 200_000, limit: 70_000 }]);
 });
 
 test("the status has no trigger when automatic compaction cannot run", async (t: TestContext): Promise<void> => {

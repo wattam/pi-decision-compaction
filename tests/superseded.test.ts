@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { supersededParts } from "../superseded.ts";
-import { buildArchive, readBranch, type Part } from "../transcript.ts";
+import { readBranch, type Part } from "../transcript.ts";
 import { createSession, lines, type TestSession, type ToolExtra, type ToolIds } from "./helpers.ts";
 
 /** IDs of the superseded parts in order. */
 function superseded(session: TestSession): string[] {
-    return [...supersededParts(readBranch(session.branch(), buildArchive(session.entries())))].map(({ id }: Part): string => id);
+    return [...supersededParts(readBranch(session.branch()))].map(({ id }: Part): string => id);
 }
 
 const partsOf: (ids: ToolIds, ...numbers: number[]) => string[] = ({ result }: ToolIds, ...numbers: number[]): string[] => numbers.map((n: number): string => `${result}.${n}`);
@@ -41,7 +41,7 @@ test("a short last part goes with its whole output", (t: TestContext): void => {
     const session: TestSession = createSession(t);
     const output: string = `${lines(20, "LONG")}\n${"y".repeat(1_900)}\n${"z".repeat(150)}`;
     const old: ToolIds = session.tool("bash", { command: "one" }, output);
-    const last: Part | undefined = readBranch(session.branch(), buildArchive(session.entries())).entries.at(-1)?.items[0].parts.at(-1);
+    const last: Part | undefined = readBranch(session.branch()).entries.at(-1)?.items[0].parts.at(-1);
     assert.ok(last);
     assert.equal(last.to - last.from, 150);
     // It holds the short last part, but not the whole output.

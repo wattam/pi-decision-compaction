@@ -3,13 +3,14 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
-    fauxAssistantMessage, fauxProvider, fauxToolCall, type AnyModel, type AssistantMessage, type ClassifierResult, type FauxProviderHandle, type FauxResponseStep, type ModelType, type StopReason, type TranscriptContext, type Usage,
+    fauxAssistantMessage, fauxProvider, fauxToolCall, type AnyModel, type AssistantMessage, type ClassifierResult, type FauxProviderHandle, type FauxResponseStep, type Message, type ModelType, type StopReason,
+    type TextContent, type TranscriptContext, type Usage,
 } from "@earendil-works/pi-ai";
 import {
     createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type AgentSessionEvent, type AgentToolResult, type CompactionEntry, type CompactionResult, type ContextEditableContent,
     type ContextEditEntry, type CreateAgentSessionResult, type ExtensionAPI, type ExtensionError, type ExtensionFactory, type ExtensionUIContext, type SessionCompactEvent, type SessionCompactFailedEvent, type SessionEntry,
+    type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import type { TObject, TString } from "typebox";
 import type { DecisionModel } from "../config.ts";
 import { ownDetails } from "../decision-compaction.ts";
 import extension from "../index.ts";
@@ -19,7 +20,6 @@ const TRIGGER: number = 20_000;
 const OUTPUTS: Record<string, string> = { large: lines(600, "LARGE"), small: lines(200, "SMALL") };
 const OUTPUT_TOKENS: number = 1_000;
 
-type FixtureParameters = TObject<{ output: TString }>;
 type CompactionEvent = SessionCompactEvent | SessionCompactFailedEvent;
 
 interface PiOptions {
@@ -31,6 +31,8 @@ interface PiOptions {
     enabled?: boolean;
     keepShare?: number;
     manager?: (dir: string) => SessionManager;
+    /** Whether a decision model is set. */
+    usable?: boolean;
 }
 
 interface RunningPi {
@@ -49,13 +51,13 @@ interface RunningPi {
 
 /** A real Pi session with the extension, a scripted chat model and a fake decision model. Nothing uses the network. */
 async function startPi(
-    t: TestContext, { decide = (): LabelScores => ({ dead: 1 }), failure, usage, hold, reserveTokens = 1_000, enabled = true, keepShare = 0.6, manager }: PiOptions = {},
+    t: TestContext, { decide = (): LabelScores => ({ dead: 1 }), failure, usage, hold, reserveTokens = 1_000, enabled = true, keepShare = 0.6, manager, usable = true }: PiOptions = {},
 ): Promise<RunningPi> {
     const { dir, agentDir }: Workspace = workspace(t);
     const cwd: string = join(dir, "project");
     mkdirSync(cwd);
     const settings: TestSettings = {
-        decisionModel: DECISION_MODEL, decisionCompaction: { triggerTokens: TRIGGER, keepShare },
+        decisionModel: usable ? DECISION_MODEL : undefined, decisionCompaction: { triggerTokens: TRIGGER, keepShare },
         compaction: { enabled, reserveTokens, keepRecentTokens: 1_000 }, retry: { enabled: false },
     };
     const settingsManager: SettingsManager = SettingsManager.inMemory(settings);
@@ -88,7 +90,7 @@ async function startPi(
         cwd, agentDir, settingsManager, resourceLoader, sessionManager, modelRuntime: runtime, model: faux.getModel("chat"), noTools: "builtin",
         customTools: [{
             name: "fixture", label: "fixture", description: "Return a fixture output.",
-            parameters: { type: "object", properties: { output: { type: "string" } }, required: ["output"] } as unknown as FixtureParameters,
+            parameters: { type: "object", properties: { output: { type: "string" } }, required: ["output"] } as unknown as ToolDefinition["parameters"],
             execute: async (_id: string, { output }: { output: string }): Promise<AgentToolResult<object>> => ({ content: [{ type: "text", text: OUTPUTS[output] }], details: {} }),
         }],
     });
@@ -151,6 +153,26 @@ const call: (output: string) => AssistantMessage = (output: string): AssistantMe
 const reply: (text: string) => AssistantMessage = (text: string): AssistantMessage => fauxAssistantMessage(text);
 const kindOf: (entry: CompactionEntry) => string | undefined = (entry: CompactionEntry): string | undefined => ownDetails(entry)?.kind;
 
+/** The texts of each user message of a recorded request that has content blocks. */
+function userTexts(request: string): string[][] {
+    return (JSON.parse(request) as Message[]).flatMap((message: Message): string[][] => (message.role === "user" && Array.isArray(message.content)
+        ? [message.content.filter((block: Extract<Message, { role: "user" }>["content"][number]): block is TextContent => typeof block === "object" && block.type === "text").map(({ text }: TextContent): string => text)]
+        : []));
+}
+
+/** Checks that a request has `text` as a whole user message. */
+function assertSent(request: string, text: string): void {
+    assert.ok(userTexts(request).some((texts: string[]): boolean => texts.length === 1 && texts[0] === text), "the text is one user message");
+}
+
+/** Checks that a request has the text of a compaction as a whole user message and nothing in Pi's wrapper. */
+function assertUnwrapped(request: string, { summary }: CompactionEntry): void {
+    assertSent(request, summary);
+    assert.ok(!userTexts(request).flat().some((text: string): boolean => text.includes("<summary>")));
+}
+
+const wrapped: (summary: string) => string = (summary: string): string => `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${summary}\n</summary>`;
+
 test("compaction in the middle of a task keeps the task running on the trimmed session", async (t: TestContext): Promise<void> => {
     const pi: RunningPi = await startPi(t);
     const requests: string[] = await pi.prompt("Find the bug.", call("large"), call("small"), reply("Fixed."));
@@ -158,9 +180,44 @@ test("compaction in the middle of a task keeps the task running on the trimmed s
     assert.equal(kindOf(pi.compactions[0]), "decision");
     assert.ok(requests[1].includes("300 LARGE"));
     assert.ok(!requests[2].includes("300 LARGE"));
-    for (const text of ["What follows is not a summary.", "[user] Find the bug.", "1 tool call omitted (fixture)", "200 SMALL"]) assert.ok(requests[2].includes(text), text);
+    for (const text of ["compacted into the following transcript.", "[user] Find the bug.", "1 tool call omitted (fixture)", "200 SMALL"]) assert.ok(requests[2].includes(text), text);
     assert.equal(pi.session.getLastAssistantText(), "Fixed.");
     assert.deepEqual(pi.notices, []);
+});
+
+test("the model gets exactly the saved text, also after a resume without a decision model", async (t: TestContext): Promise<void> => {
+    const pi: RunningPi = await startPi(t);
+    const requests: string[] = await pi.prompt("Find the bug.", call("large"), call("small"), reply("Fixed."));
+    assertUnwrapped(requests[2], pi.compactions[0]);
+    const file: string | undefined = pi.sessionManager.getSessionFile();
+    assert.ok(file);
+    const later: RunningPi = await startPi(t, { usable: false, manager: (): SessionManager => SessionManager.open(file) });
+    const [request]: string[] = await later.prompt("Go on.", reply("Done."));
+    assertUnwrapped(request, pi.compactions[0]);
+});
+
+test("a compaction saved before the change keeps Pi's wrapper until the next decision compaction", async (t: TestContext): Promise<void> => {
+    const old: string = "What follows is not a summary.\n\n<session>\n[user] Old.\n</session>";
+    const manager: (dir: string) => SessionManager = (dir: string): SessionManager => {
+        const saved: SessionManager = SessionManager.create(join(dir, "project"), join(dir, "sessions"));
+        const user: (content: string) => string = (content: string): string => saved.appendMessage({ role: "user", content, timestamp: Date.now() });
+        const assistant: (text: string, input: number) => string = (text: string, input: number): string => saved.appendMessage({
+            role: "assistant", content: [{ type: "text", text }], api: "faux", provider: "fixture", model: "chat", usage: usageOf({ input }), stopReason: "stop", timestamp: Date.now(),
+        });
+        user("Old.");
+        assistant("Earlier answer.", 0);
+        const kept: string = user("Kept.");
+        assistant("Ready.", 100);
+        saved.appendCompaction(old, kept, 100, { readFiles: [], modifiedFiles: [], decisionCompaction: { version: 1, kind: "decision", archive: "/archive" } }, true);
+        return saved;
+    };
+    const pi: RunningPi = await startPi(t, { manager });
+    const [request]: string[] = await pi.prompt("Continue.", reply("Done."));
+    assertSent(request, wrapped(old));
+    const requests: string[] = await pi.prompt("Find the bug.", call("large"), call("small"), reply("Fixed."));
+    assert.equal(pi.compactions.length, 2);
+    assert.equal(kindOf(pi.compactions[1]), "decision");
+    assertUnwrapped(requests[2], pi.compactions[1]);
 });
 
 test("a failed scoring request does not stop the task either", async (t: TestContext): Promise<void> => {
@@ -169,6 +226,8 @@ test("a failed scoring request does not stop the task either", async (t: TestCon
     assert.equal(pi.scoring.length, 2);
     assert.equal(kindOf(pi.compactions[0]), "pi");
     assert.ok(requests[3].includes("PI SUMMARY") && !requests[3].includes("300 LARGE"));
+    assert.ok(pi.compactions[0].summary.includes("PI SUMMARY"));
+    assertSent(requests[3], wrapped(pi.compactions[0].summary));
     assert.equal(pi.session.getLastAssistantText(), "Fixed.");
     assert.deepEqual(pi.chat, ["redraw", "notice"]);
 });
@@ -316,7 +375,7 @@ for (const mode of ["decision", "fallback", "cancel"]) {
         assert.ok(!retry.includes("300 LARGE") && !retry.includes("FAILED ATTEMPT") && retry.includes("Continue."));
         if (mode === "decision") {
             assert.equal(kindOf(pi.compactions[0]), "decision");
-            assert.ok(retry.includes("What follows is not a summary."));
+            assert.ok(retry.includes("compacted into the following transcript."));
             assert.deepEqual(pi.notices, []);
         } else {
             assert.ok(!requests[1].includes("FAILED ATTEMPT"));
@@ -332,14 +391,14 @@ test("a session resumed above Pi's threshold and the trigger compacts before the
     const pi: RunningPi = await startPi(t, { manager: resumed(40_000), reserveTokens: 70_000 });
     const [request]: string[] = await pi.prompt("Continue.", reply("Done."));
     assert.deepEqual(pi.events.map(({ type, reason }: CompactionEvent): ("session_compact" | "session_compact_failed" | "manual" | "threshold" | "overflow")[] => [type, reason]), [["session_compact", "threshold"]]);
-    assert.ok(request.includes("What follows is not a summary.") && !request.includes("300 LARGE"));
+    assert.ok(request.includes("compacted into the following transcript.") && !request.includes("300 LARGE"));
 });
 
 test("a session resumed above the trigger but below Pi's threshold compacts after its first completed turn", async (t: TestContext): Promise<void> => {
     const pi: RunningPi = await startPi(t, { manager: resumed(25_000) });
     const [first, second]: string[] = await pi.prompt("Continue.", call("small"), reply("Done."));
     assert.ok(first.includes("300 LARGE"), "the prompt is sent before any compaction");
-    assert.ok(second.includes("What follows is not a summary.") && !second.includes("300 LARGE"));
+    assert.ok(second.includes("compacted into the following transcript.") && !second.includes("300 LARGE"));
     assert.equal(kindOf(pi.compactions[0]), "decision");
 });
 

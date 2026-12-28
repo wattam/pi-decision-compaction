@@ -70,15 +70,15 @@ test("a head or a question that cannot fit fails without being truncated", (): v
     assert.throws((): DecisionRequest[] => planRequests(DECISION_MODEL, 4_000, "", blocks, about(blocks, { ...QUESTION, instructions: "x".repeat(20_000) })), tooLarge);
 });
 
-test("data media URLs are altered in every part of the request but not in the caller's data", (): void => {
+test("data media URLs are altered in the head, the evidence and the instructions but not in the caller's data", (): void => {
     const url: string = "data:image/png;base64,AAAA";
     const altered: string = "data :image/png;base64,AAAA";
     const blocks: Block[] = [block("a", `see ${url} and "data: plain"`)];
-    const questions: Asked = about(blocks, { type: "choice", instructions: `About ${url}`, criteria: { yes: url, no: "no" } });
+    const questions: Asked = about(blocks, { type: "choice", instructions: `About ${url}`, criteria: QUESTION.criteria });
     const given: { blocks: Block[]; questions: Asked } = structuredClone({ blocks, questions });
     const [request]: DecisionRequest[] = planRequests(DECISION_MODEL, 262_144, `${url}\n`, blocks, questions);
     assert.equal(request.state, `${altered}\n[a] see ${altered} and "data: plain"`);
-    assert.deepEqual(request.questions.a, { type: "choice", instructions: `About ${altered}`, criteria: { yes: altered, no: "no" } });
+    assert.deepEqual(request.questions.a, { type: "choice", instructions: `About ${altered}`, criteria: QUESTION.criteria });
     assert.deepEqual({ blocks, questions }, given);
 });
 

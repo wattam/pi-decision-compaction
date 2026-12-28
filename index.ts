@@ -2,9 +2,8 @@ import { isRecoverableLength } from "@earendil-works/pi-ai";
 import { estimateTokens, getLatestCompactionEntry, type CompactionResult, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { contextTokens, showCompactionSizes } from "./compaction-message.ts";
 import { compactionLimits, contextWindowOf, DEFAULT_KEEP_SHARE, DEFAULT_TRIGGER_TOKENS, PROVIDER, readSettings, resolveDecisionModel, resolveTrigger, type DecisionModel, type DecisionSettings } from "./config.ts";
-import { compactByDecision, keptSize, type Attempt, type DecisionInput, type DecisionOutcome, type Fallback, type SavedDetails } from "./decision-compaction.ts";
+import { compactByDecision, isTranscript, keptSize, type Attempt, type DecisionInput, type DecisionOutcome, type Fallback, type SavedDetails } from "./decision-compaction.ts";
 import { collectFileOps, inheritFileOps, rebuildPreparation, runPiCompaction } from "./pi-compaction.ts";
-import { registerRecall } from "./recall.ts";
 import type { StatusRequest } from "./status.ts";
 
 /** What `tryDecision` gives: a finished compaction, or the reason why Pi should compact instead. */
@@ -75,8 +74,6 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         return { limits, trigger: resolveTrigger(contextWindowOf(ctx), limits.reserveTokens, settings.triggerTokens) };
     };
 
-    const isSaved = (ctx: ExtensionContext) => ctx.sessionManager.getSessionFile() !== undefined;
-
     /** Counts the requests of an attempt that no compaction entry of this extension carries. */
     const recordUsage = (attempt: Attempt | undefined, note: string) => {
         if (attempt?.usage) pi.appendUsage({ kind: "decision_compaction", provider: PROVIDER, model: attempt.model, usage: attempt.usage, note });
@@ -85,7 +82,6 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
     const tryDecision = async (input: Omit<DecisionInput, "keepShare" | "model" | "attempt">): Promise<Decision> => {
         const { ctx, signal } = input;
         if (!model) return { kind: "fallback", fallback: { reason: "no usable decision model" } };
-        if (!isSaved(ctx)) return { kind: "fallback", fallback: { reason: "the session is not saved" } };
         const attempt: Attempt = { model: model.id, requests: 0, durationMs: 0 };
         const started = performance.now();
         let outcome: DecisionOutcome;
@@ -104,8 +100,8 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
             return { kind: "aborted" };
         }
         if (outcome.kind === "none") return { kind: "fallback", fallback: { reason: outcome.reason, attempt } };
-        const { summary, firstKeptEntryId, files, archive } = outcome;
-        const decisionCompaction: SavedDetails = { version: 1, kind: "decision", archive, attempt };
+        const { summary, firstKeptEntryId, files } = outcome;
+        const decisionCompaction: SavedDetails = { version: 2, kind: "decision", attempt };
         return { kind: "done", compaction: { summary, firstKeptEntryId, usage: attempt.usage, details: { ...files, decisionCompaction } } };
     };
 
@@ -120,7 +116,6 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
             return;
         }
         model = resolved.model;
-        registerRecall(pi, model);
     });
 
     // Both events follow the redraw of a `turn_end` or automatic compaction.
@@ -180,6 +175,17 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         inheritFileOps(event.branchEntries, preparation);
     });
 
+    // Pi would put the text in `<summary>` tags. This hook keeps later system messages in place, `context` would merge them into the first one.
+    pi.on("context_with_system", ({ messages }, ctx) => {
+        const latest = getLatestCompactionEntry(ctx.sessionManager.getBranch());
+        if (!latest || !isTranscript(latest)) return;
+        return {
+            messages: messages.map((message): typeof message => message.role === "compactionSummary" && message.summary === latest.summary
+                ? { role: "user", content: [{ type: "text", text: message.summary }], timestamp: message.timestamp }
+                : message),
+        };
+    });
+
     pi.on("session_compact", ({ reason }, ctx) => {
         if (reason !== "manual" || pendingWarnings.length === 0) return;
         // No event follows the redraw of a manual compaction. Pi becomes idle in the same step as the redraw.
@@ -203,7 +209,7 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
         const { ctx, reply } = data as StatusRequest;
         const { limits, trigger } = current(ctx);
         const active = limits.enabled ? trigger : undefined;
-        if (model && isSaved(ctx)) reply({ mode: "decision", trigger: active, limit: active === undefined ? 0 : keptSize(ctx, active, settings.keepShare).tokens });
+        if (model) reply({ mode: "decision", trigger: active, limit: active === undefined ? 0 : keptSize(ctx, active, settings.keepShare).tokens });
         else reply({ mode: "pi", trigger: active });
     });
 }

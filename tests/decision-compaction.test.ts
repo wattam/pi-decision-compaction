@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import type { AssistantMessage, ClassifierAnswer, ClassifierChoiceQuestion, ClassifierResult, NestedToolCalls, TextContent, ThinkingContent, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ProjectedSessionEntry, SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { DecisionModel } from "../config.ts";
-import { compactByDecision, estimateChat, fileLists, keptSize, ownDetails, type Attempt, type ChatEstimate, type DecisionOutcome, type OwnDetails } from "../decision-compaction.ts";
-import { buildArchive, type AgentMessage } from "../transcript.ts";
+import { compactByDecision, estimateChat, fileLists, isTranscript, keptSize, ownDetails, withoutFileLists, type Attempt, type ChatEstimate, type DecisionOutcome } from "../decision-compaction.ts";
+import type { AgentMessage } from "../transcript.ts";
 import {
-    answers, byUnit, createContext, createRegistry, createSession, DECISION_MODEL, decisionModel, hasArchive, image, lines, longSession, newestMessages, newestSize, preview, resultOf, unitOf, usageOf, type Decide, type FakeContext,
+    answers, byUnit, createContext, createRegistry, createSession, DECISION_MODEL, decisionModel, image, lines, longSession, newestMessages, newestSize, preview, resultOf, unitOf, usageOf, type Decide, type FakeContext,
     type LabelScores, type LongSession, type RecordedRequest, type TestClassifierContext, type TestRegistry, type TestSession, type ToolIds,
 } from "./helpers.ts";
 
@@ -44,8 +43,12 @@ async function run(
     return { outcome, attempt, registry, units: registry.requests.flatMap(({ questions }: RecordedRequest): string[] => Object.values(questions).map(unitOf)) };
 }
 
-function save(session: TestSession, { summary, firstKeptEntryId, files, archive }: DoneOutcome): void {
-    session.manager.appendCompaction(summary, firstKeptEntryId, 1, { ...files, decisionCompaction: { version: 1, kind: "decision", archive } }, true);
+function save(session: TestSession, { summary, firstKeptEntryId, files }: DoneOutcome): void {
+    session.manager.appendCompaction(summary, firstKeptEntryId, 1, { ...files, decisionCompaction: { version: 2, kind: "decision" } }, true);
+}
+
+function entry(details: unknown): SessionEntry {
+    return { type: "compaction", id: "c", parentId: null, timestamp: "", summary: "", firstKeptEntryId: "a", tokensBefore: 1, details };
 }
 
 /** Scores the parts of one tool output with `own` and all other units with `other`. */
@@ -156,7 +159,7 @@ test("a removed call cannot leave an orphan in the newest messages", async (t: T
     assert.equal((await run(session, { drafts })).outcome.kind, "none");
 });
 
-test("the text explains itself, names the archive and ends with the file lists", async (t: TestContext): Promise<void> => {
+test("the text has the fixed introduction, the session and only the modified files", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("go");
     session.tool("edit", { path: "src/b.ts", edits: [] }, "ok");
@@ -167,23 +170,39 @@ test("the text explains itself, names the archive and ends with the file lists",
     const { outcome }: Run = await run(session);
     assert.ok(outcome.kind === "done");
     assert.equal(outcome.firstKeptEntryId, last.assistant);
-    assert.ok(outcome.summary.startsWith("What follows is not a summary."));
-    assert.ok(outcome.summary.includes("call the recall tool with plain questions"));
-    assert.ok(outcome.summary.includes(`The archive is the file ${session.archiveFile}, readable by line number.\n\n<session>\n[user] go\n`));
-    assert.ok(outcome.summary.trimEnd().endsWith("\n</session>\n\n<read-files>\nsrc/a.ts\nsrc/c.ts\nsrc/nested.ts\n</read-files>\n\n<modified-files>\nsrc/b.ts\nsrc/new.ts\n</modified-files>"));
+    const body: string = [
+        "The conversation history before this point was compacted into the following transcript.",
+        "",
+        "- Tool inputs and outputs were truncated.",
+        "- User messages were preserved in full.",
+        "- Some assistant and extension messages were removed.",
+        "",
+        "<transcript>",
+        "",
+        "<session>",
+        "[user] go",
+        '[tool_use: edit {"path":"src/b.ts","edits":[]}]', "[tool_result] ok",
+        '[tool_use: write {"path":"src/new.ts","content":"x"}]', "[tool_result] ok",
+        '[tool_use: codemode {"code":"script"}]', "[tool_result] ok",
+        "[… 3 tool calls omitted (read ×3) …]",
+        "</session>",
+    ].join("\n");
+    assert.equal(outcome.summary, `${body}\n\n<modified-files>\nsrc/b.ts\nsrc/new.ts\n</modified-files>\n\n</transcript>`);
     assert.deepEqual(outcome.files, { readFiles: ["src/a.ts", "src/c.ts", "src/nested.ts"], modifiedFiles: ["src/b.ts", "src/new.ts"] });
-    assert.equal(readFileSync(session.archiveFile, "utf8"), buildArchive(session.entries()).text);
-    assert.equal(outcome.archive, session.archiveFile);
+    save(session, outcome);
+    const saved: SessionEntry | undefined = session.branch().at(-1);
+    assert.ok(saved?.type === "compaction");
+    assert.equal(withoutFileLists(saved), `${body}\n\n</transcript>`);
 });
 
-test("empty file lists are omitted with their tags", async (t: TestContext): Promise<void> => {
+test("without modified files the section is left out with its blank line", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("go");
     for (let index: number = 0; index < 4; index++) session.tool("bash", { command: `${index}` }, lines(60, "OUT"));
     session.assistant("Done.");
     const { outcome }: Run = await run(session);
     assert.ok(outcome.kind === "done");
-    assert.ok(!outcome.summary.includes("read-files") && !outcome.summary.includes("modified-files"));
+    assert.ok(outcome.summary.endsWith("<session>\n[user] go\n[… 4 tool calls omitted (bash ×4) …]\n</session>\n\n</transcript>"));
 });
 
 test("a later compaction asks about every piece again and only its own scores decide", async (t: TestContext): Promise<void> => {
@@ -234,9 +253,6 @@ test("only the session content that belongs in the context is used", async (t: T
     for (const text of ["HARNESSLINE", "TOPSECRET", "GONETEXT", "OLDTEXT", image.data]) assert.ok(!summary.includes(text) && !states.includes(text), text);
     assert.ok(summary.includes(url));
     assert.ok(states.includes("data :image/png;base64,AAAA") && !states.includes(url));
-    const archive: string = readFileSync(session.archiveFile, "utf8");
-    for (const text of ["HARNESSLINE", "GONETEXT", "OLDTEXT", url, "[image omitted]"]) assert.ok(archive.includes(text), `the archive has ${text}`);
-    for (const text of ["TOPSECRET", "cat key", "NEWTEXT", image.data]) assert.ok(!archive.includes(text), `the archive does not have ${text}`);
 });
 
 test("instructions reach the decision model", async (t: TestContext): Promise<void> => {
@@ -260,7 +276,6 @@ test("there is no decision compaction without anything to cut, a response or roo
     const crowded: LongSession = longSession(t);
     crowded.tool("read", { path: "huge" }, "H".repeat(12_000));
     assert.deepEqual((await run(crowded)).outcome, { kind: "none", reason: "the newest messages leave no room" });
-    for (const session of [uncut, unanswered, short, crowded]) assert.equal(hasArchive(session), false);
 });
 
 test("the attempt holds every score as given with 3 decimals and leaves out missing answers", async (t: TestContext): Promise<void> => {
@@ -283,13 +298,7 @@ test("the attempt holds every score as given with 3 decimals and leaves out miss
     assert.equal(attempt.usage.cost.total, 0.5);
 });
 
-test("a failed archive write discards the result with its reason", async (t: TestContext): Promise<void> => {
-    const session: LongSession = longSession(t);
-    writeFileSync(session.archiveDir, "a file blocks the directory");
-    await assert.rejects(run(session), /^\w*Error: the archive could not be written: ./);
-});
-
-test("a cancelled compaction rejects and writes no archive", async (t: TestContext): Promise<void> => {
+test("a cancelled compaction rejects", async (t: TestContext): Promise<void> => {
     const session: LongSession = longSession(t);
     const controller: AbortController = new AbortController();
     const registry: TestRegistry = createRegistry({
@@ -299,23 +308,25 @@ test("a cancelled compaction rejects and writes no archive", async (t: TestConte
         },
     });
     await assert.rejects(run(session, { registry, signal: controller.signal }), { message: "cancelled" });
-    assert.equal(hasArchive(session), false);
 });
 
 test("only valid details of this extension are recognized", (): void => {
-    const entry: (details: unknown) => SessionEntry = (details: unknown): SessionEntry => ({ type: "compaction", id: "c", parentId: null, timestamp: "", summary: "", firstKeptEntryId: "a", tokensBefore: 1, details });
-    const own: OwnDetails = { version: 1, kind: "decision", archive: "/a" };
-    assert.deepEqual(ownDetails(entry({ readFiles: [], modifiedFiles: [], decisionCompaction: own })), own);
     const attempt: Attempt = { model: DECISION_MODEL, requests: 1, durationMs: 5, scores: { labels: ["needed"], byId: { "e.1": [0.1] } } };
-    assert.deepEqual(ownDetails(entry({ decisionCompaction: { ...own, attempt } })), own);
-    // Earlier versions saved scores in `cut`.
-    for (const cut of [{}, { "e.1": [0.1, 0.2] }]) assert.deepEqual(ownDetails(entry({ decisionCompaction: { ...own, cut } })), own);
-    assert.equal(ownDetails(entry({ decisionCompaction: { version: 1, kind: "pi" } }))?.kind, "pi");
+    for (const version of [1, 2]) {
+        for (const kind of ["decision", "pi"]) assert.deepEqual(ownDetails(entry({ decisionCompaction: { version, kind, attempt } })), { version, kind });
+    }
+    // Earlier versions saved more fields.
+    assert.deepEqual(ownDetails(entry({ decisionCompaction: { version: 1, kind: "decision", archive: "/a", cut: {} } })), { version: 1, kind: "decision" });
     for (const details of [
-        undefined, null, "text", [], {}, { decisionCompaction: null }, { decisionCompaction: { ...own, version: 2 } }, { decisionCompaction: { ...own, kind: "other" } },
-        { decisionCompaction: { ...own, archive: 5 } },
+        undefined, null, "text", [], {}, { decisionCompaction: null }, { decisionCompaction: { version: 3, kind: "decision" } }, { decisionCompaction: { version: "2", kind: "decision" } },
+        { decisionCompaction: { version: 2, kind: "other" } },
     ]) assert.equal(ownDetails(entry(details)), undefined, JSON.stringify(details));
     assert.equal(ownDetails({ type: "custom", id: "x", parentId: null, timestamp: "", customType: "x", data: {} }), undefined);
+});
+
+test("only a decision compaction in the new form is a transcript", (): void => {
+    const cases: [version: number, kind: string, expected: boolean][] = [[2, "decision", true], [1, "decision", false], [1, "pi", false], [2, "pi", false]];
+    for (const [version, kind, expected] of cases) assert.equal(isTranscript(entry({ decisionCompaction: { version, kind } })), expected, `${version} ${kind}`);
 });
 
 test("file lists are read from untrusted details", (): void => {

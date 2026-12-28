@@ -234,7 +234,7 @@ test("Pi compaction returns a draft with the summary, usage, file lists and mark
     assert.ok(draft.summary.startsWith("PI SUMMARY"));
     assert.equal(draft.firstKeptEntryId, preparation.firstKeptEntryId);
     assert.equal(draft.usage?.cost.total, 0.5);
-    assert.deepEqual(draft.details, { readFiles: ["read.ts"], modifiedFiles: ["edited.ts"], decisionCompaction: { version: 1, kind: "pi", reason: "test" } });
+    assert.deepEqual(draft.details, { readFiles: ["read.ts"], modifiedFiles: ["edited.ts"], decisionCompaction: { version: 2, kind: "pi", reason: "test" } });
     assert.equal(registry.summaries.length, 1);
     assert.equal(registry.summaries[0].model.id, chatModel().id);
     assert.equal(registry.summaries[0].options.signal, signal);
@@ -273,13 +273,20 @@ test("Pi compaction fails without a chat model", async (t: TestContext): Promise
     await assert.rejects(run(), { message: "No model selected" });
 });
 
-const authors: [name: string, fromHook: boolean, marker: object][] = [["this extension", true, { decisionCompaction: { version: 1, kind: "pi" } }], ["Pi", false, {}]];
-for (const [name, fromHook, marker] of authors) {
+const bothLists: string = "\n\n<read-files>\na.ts\n</read-files>\n\n<modified-files>\nc.ts\n</modified-files>";
+const authors: [name: string, fromHook: boolean, marker: object, lists: string, previous: string][] = [
+    ["this extension", true, { decisionCompaction: { version: 1, kind: "pi" } }, bothLists, "<previous-summary>\nEARLIER\n</previous-summary>"],
+    ["Pi", false, {}, bothLists, "<previous-summary>\nEARLIER\n</previous-summary>"],
+    [
+        "a decision compaction in the new form", true, { decisionCompaction: { version: 2, kind: "decision" } },
+        "\n\n<modified-files>\nc.ts\n</modified-files>\n\n</transcript>", "<previous-summary>\nEARLIER\n\n</transcript>\n</previous-summary>",
+    ],
+];
+for (const [name, fromHook, marker, lists, previous] of authors) {
     test(`a summary with new messages has one set of file lists after a compaction by ${name}`, async (t: TestContext): Promise<void> => {
         const session: TestSession = createSession(t);
         session.user("go");
         const kept: string = session.user("continue");
-        const lists: string = "\n\n<read-files>\na.ts\n</read-files>\n\n<modified-files>\nc.ts\n</modified-files>";
         session.manager.appendCompaction(`EARLIER${lists}`, kept, 10, { readFiles: ["a.ts"], modifiedFiles: ["c.ts"], ...marker }, fromHook);
         session.tool("read", { path: "b.ts" }, "content");
         session.user("last request ".repeat(60));
@@ -292,6 +299,7 @@ for (const [name, fromHook, marker] of authors) {
             const registry: TestRegistry = createRegistry();
             const { summary }: CompactionEntryDraft = await runPiCompaction(createHost().pi, createContext(session, { registry }), preparation, undefined, FALLBACK);
             const request: string = JSON.stringify(registry.summaries[0].context.messages);
+            assert.ok(request.includes(JSON.stringify(previous).slice(1, -1)));
             assert.ok(request.includes("EARLIER") && !request.includes("<read-files>") && !request.includes("<modified-files>"));
             assert.equal(summary, "PI SUMMARY\n\n<read-files>\na.ts\nb.ts\n</read-files>\n\n<modified-files>\nc.ts\n</modified-files>");
         }
@@ -303,11 +311,21 @@ for (const source of sources) {
     test(`${source} replaces only exact inherited file lists when Pi copies a split-turn summary`, async (t: TestContext): Promise<void> => {
         const lists: string = "\n\n<read-files>\na.ts\nb.ts\n</read-files>\n\n<modified-files>\nc.ts\n</modified-files>";
         const body: string = `Quoted example:${lists}\nEnd of example.`;
-        for (const suffix of [lists, lists.replace("a.ts", "other.ts")]) {
+        const other: string = lists.replace("a.ts", "other.ts");
+        const modified: string = "\n\n<modified-files>\nc.ts\n</modified-files>";
+        const end: string = "\n\n</transcript>";
+        const open: string = `Introduction\n\n<transcript>\n\n<session>\n[user] <summary>x</summary> <session> <transcript>${modified}\n</session>`;
+        const cases: [summary: string, history: string, version: 1 | 2][] = [
+            [body + lists, body, 1],
+            [body + other, body + other, 1],
+            [open + modified + end, open + end, 2],
+            [open + modified.replace("c.ts", "other.ts") + end, open + modified.replace("c.ts", "other.ts") + end, 2],
+        ];
+        for (const [summary, history, version] of cases) {
             const session: TestSession = createSession(t);
             const kept: string = session.user("continue");
-            session.manager.appendCompaction(body + suffix, kept, 10, {
-                readFiles: ["a.ts", "b.ts"], modifiedFiles: ["c.ts"], decisionCompaction: { version: 1, kind: "decision" },
+            session.manager.appendCompaction(summary, kept, 10, {
+                readFiles: ["a.ts", "b.ts"], modifiedFiles: ["c.ts"], decisionCompaction: { version, kind: "decision" },
             }, true);
             session.tool("edit", { path: "a.ts" }, "ok");
             session.assistant("answer".repeat(100));
@@ -324,7 +342,6 @@ for (const source of sources) {
                 assert.equal(await host.emit({ type: source, reason: "manual", preparation, branchEntries: session.branch(), signal }, ctx), undefined);
                 draft = await runPiCompaction(host.pi, ctx, preparation, signal, FALLBACK);
             }
-            const history: string = suffix === lists ? body : body + suffix;
             const updated: string = "\n\n<read-files>\nb.ts\n</read-files>\n\n<modified-files>\na.ts\nc.ts\n</modified-files>";
             assert.equal(draft.summary, `${history}\n\n---\n\n**Turn Context (split turn):**\n\nPI SUMMARY${updated}`);
             const { readFiles, modifiedFiles }: FileLists = fileLists(draft.details);

@@ -5,13 +5,12 @@ import { sessionEntryToContextMessages, type ContextEditableContent, type Contex
 export type AgentMessage = ReturnType<typeof sessionEntryToContextMessages>[number];
 type BashMessage = Extract<AgentMessage, { role: "bashExecution" }>;
 
-/** One piece of an item: `body.slice(from, to)`, its line end included. Lines and archive lines count from 1. */
+/** One piece of an item: `body.slice(from, to)`, its line end included. Lines count from 1. */
 export interface Part {
     id: string;
     from: number;
     to: number;
     lines: [number, number];
-    archive: [number, number];
 }
 
 export interface Item {
@@ -25,17 +24,6 @@ export interface Item {
     body: string;
     /** The whole body in order, at least one. */
     parts: Part[];
-    archive: [number, number];
-    /** Changes when archive lines of another branch lie between two items. */
-    segment: number;
-}
-
-export interface Archive {
-    text: string;
-    /** Items by entry ID. Empty for an entry that only has a placeholder line. */
-    items: Map<string, Item[]>;
-    order: string[];
-    ranges: Map<string, [number, number]>;
 }
 
 export interface Transcript {
@@ -99,7 +87,7 @@ export function sliceText(body: string, { from, to }: { from: number; to: number
     return body.slice(from, trimmedEnd(body, from, to));
 }
 
-export function bodyText(content: ContextEditableContent | null | undefined): string {
+function bodyText(content: ContextEditableContent | null | undefined): string {
     if (typeof content === "string") return content;
     const texts: string[] = [];
     for (const block of content ?? []) {
@@ -109,11 +97,11 @@ export function bodyText(content: ContextEditableContent | null | undefined): st
     return texts.join("\n");
 }
 
-export function callBody(args: unknown): string {
+function callBody(args: unknown): string {
     return JSON.stringify(args ?? {});
 }
 
-export function bashCallBody(message: Pick<BashMessage, "command">): string {
+function bashCallBody(message: Pick<BashMessage, "command">): string {
     return JSON.stringify({ command: message.command });
 }
 
@@ -130,12 +118,12 @@ export function bashResultBody(message: BashMessage): string {
     return texts.filter(Boolean).join("\n");
 }
 
-/** The items of one entry. They depend only on the entry. `buildArchive` fills in the archive ranges of the parts. */
-export function readEntry(entry: SessionEntry): Omit<Item, "archive" | "segment">[] {
+/** The items of one entry. They depend only on the entry. */
+export function readEntry(entry: SessionEntry): Item[] {
     const { id } = entry;
     const item = (kind: Item["kind"], body: string, itemId = id) => ({
         id: itemId, kind, entryId: id, body,
-        parts: pieces(body, CHUNK).map((piece, index): Part => ({ id: `${itemId}.${index + 1}`, ...piece, archive: [0, 0] })),
+        parts: pieces(body, CHUNK).map((piece, index): Part => ({ id: `${itemId}.${index + 1}`, ...piece })),
     });
     const call = (n: number, callId: string, toolName: string, body: string) => ({ ...item("call", body, `${id}.c${n}`), callId, toolName });
     const result = (callId: string, toolName: string, body: string) => ({ ...item("result", body), callId, toolName });
@@ -170,7 +158,7 @@ export function readEntry(entry: SessionEntry): Omit<Item, "archive" | "segment"
     }
 }
 
-/** The text before an item's body in the archive and in decision-model requests. */
+/** The text before an item's body in decision-model requests. */
 export function itemHeading(item: Pick<Item, "id" | "kind" | "toolName">): string {
     switch (item.kind) {
         case "user":
@@ -215,46 +203,6 @@ function isEditable(entry: SessionEntry): boolean {
     return entry.type === "custom_message" || (entry.type === "message" && ["user", "assistant", "toolResult"].includes(entry.message.role));
 }
 
-/** The original text of all branches in session-file order. Lines of earlier entries never change. */
-export function buildArchive(entries: SessionEntry[]): Archive {
-    const lines: string[] = [];
-    const items = new Map<string, Item[]>();
-    const ranges = new Map<string, [number, number]>();
-    const append = (text: string): [number, number] => {
-        const from = lines.length + 1;
-        for (const line of text.split("\n")) lines.push(line);
-        return [from, lines.length];
-    };
-    const place = (item: Omit<Item, "archive" | "segment">): Item => {
-        const from = lines.length + 1;
-        let { parts } = item;
-        if (item.kind === "result") {
-            append(itemHeading(item).trimEnd());
-            parts = parts.map((part) => {
-                if (parts.length > 1) append(partHeading(part).trimEnd());
-                return { ...part, archive: append(sliceText(item.body, part)) };
-            });
-        } else {
-            const heading = itemHeading(item);
-            append(heading + item.body);
-            const first = heading.endsWith("\n") ? from + 1 : from;
-            parts = parts.map((part) => ({ ...part, archive: [first + part.lines[0] - 1, first + part.lines[1] - 1] }));
-        }
-        return { ...item, parts, archive: [from, lines.length], segment: 0 };
-    };
-    for (const entry of entries) {
-        const from = lines.length + 1;
-        const placed = readEntry(entry).map(place);
-        if (placed.length === 0) {
-            if (!isEditable(entry)) continue;
-            append(`[empty ${entry.id}]`);
-        }
-        items.set(entry.id, placed);
-        ranges.set(entry.id, [from, lines.length]);
-    }
-    return { text: lines.map((line) => `${line}\n`).join(""), items, order: [...items.keys()], ranges };
-}
-
 /** A copy of an editable entry with other content, in the form Pi saves. */
 function replaceContent(entry: SessionEntry, content: ContextEditableContent): SessionEntry {
     if (entry.type === "custom_message") return { ...entry, content } as SessionEntry;
@@ -282,32 +230,19 @@ export function editedBranch(branch: SessionEntry[], drafts: SessionBoundaryDraf
     });
 }
 
+function itemsOf(entry: SessionEntry, edit?: "removed" | "replaced"): Item[] {
+    if (edit === "removed") return [];
+    if (edit === undefined) return readEntry(entry);
+    return readEntry({ ...entry, id: `${entry.id}@${contentHash(entry)}` }).map((item) => ({ ...item, entryId: entry.id }));
+}
+
 /** The items of the active branch. `drafts` are edits that are not saved yet. */
-export function readBranch(branch: SessionEntry[], archive: Archive, drafts?: SessionBoundaryDraft[]): Transcript {
-    const onBranch = new Set(branch.map(({ id }) => id));
-    const segments = new Map<string, number>();
-    let segment = 0;
-    for (const id of archive.order) {
-        if (onBranch.has(id)) segments.set(id, segment);
-        else segment++;
-    }
-    const entries = editedBranch(branch, drafts).map(({ entry, edit }) => {
-        let items: Omit<Item, "segment">[] = [];
-        const range = archive.ranges.get(entry.id);
-        if (edit === undefined) {
-            items = archive.items.get(entry.id) ?? [];
-        } else if (edit === "replaced" && range) {
-            // The range names the original entry. The archive does not hold the replacement.
-            items = readEntry({ ...entry, id: `${entry.id}@${contentHash(entry)}` }).map((item) => ({
-                ...item, entryId: entry.id, archive: range, parts: item.parts.map((part) => ({ ...part, archive: range })),
-            }));
-        }
-        return {
-            entry,
-            items: items.map((item) => ({ ...item, segment: segments.get(entry.id) ?? 0 })),
-            hidden: entry.type === "custom_message" && entry.customType === "harness",
-        };
-    });
+export function readBranch(branch: SessionEntry[], drafts?: SessionBoundaryDraft[]): Transcript {
+    const entries = editedBranch(branch, drafts).map(({ entry, edit }) => ({
+        entry,
+        items: itemsOf(entry, edit),
+        hidden: entry.type === "custom_message" && entry.customType === "harness",
+    }));
     return { entries };
 }
 

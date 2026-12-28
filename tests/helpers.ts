@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -10,7 +10,7 @@ import type {
 import {
     createEventBus, SessionManager,
     type CompactionEntryDraft, type CompactionResult, type ContextEditableContent, type ContextUsage, type ExtensionAPI, type ExtensionContext, type ExtensionEvent, type ExtensionFactory, type ProjectedSessionEntry,
-    type SessionBeforeCompactResult, type SessionBoundaryDraft, type SessionEntry, type SessionHeader, type SessionMessageEntry, type SessionProjection, type ToolDefinition, type TurnEndEvent, type TurnEndEventResult, type UsageRecord,
+    type SessionBeforeCompactResult, type SessionBoundaryDraft, type SessionEntry, type SessionHeader, type SessionMessageEntry, type SessionProjection, type TurnEndEvent, type TurnEndEventResult, type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import type { DecisionRequest, Questions, Scores } from "../classifier.ts";
 import type { DecisionModel, ModelRegistry } from "../config.ts";
@@ -29,7 +29,6 @@ export type Decide = (question: ClassifierChoiceQuestion, id: string) => LabelSc
 export interface Workspace {
     dir: string;
     agentDir: string;
-    archiveDir: string;
 }
 
 /** The IDs of a tool call and its result. */
@@ -44,7 +43,6 @@ export type ToolExtra = Partial<ToolResultMessage> & { text?: string };
 
 export interface TestSession extends Workspace {
     manager: SessionManager;
-    archiveFile: string;
     system(chars: number, extra?: Partial<SystemMessage>): string;
     user(content: UserMessage["content"]): string;
     assistant(content: string | AssistantMessage["content"], extra?: Partial<AssistantMessage>): string;
@@ -132,7 +130,6 @@ export interface TurnEndRun {
 
 export interface FakeHost {
     settings: TestSettings;
-    tools: Map<string, ToolDefinition>;
     usages: UsageRecord[];
     pi: ExtensionAPI;
     load(factory: ExtensionFactory): FakeHost;
@@ -175,7 +172,7 @@ export function workspace(t: TestContext): Workspace {
         else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
         rmSync(dir, { recursive: true, force: true });
     });
-    return { dir, agentDir, archiveDir: join(agentDir, "decision-compaction") };
+    return { dir, agentDir };
 }
 
 /** Lines of exactly 100 characters including the line end, so 20 lines are one 2,000-character piece. The last line has no line end. */
@@ -191,7 +188,6 @@ export function createSession(t: TestContext, { persisted = true }: SessionOptio
     const session: TestSession = {
         ...paths,
         manager,
-        archiveFile: join(paths.archiveDir, `${manager.getSessionId()}.txt`),
         /** A system message of `chars` characters, without tools. */
         system: (chars: number, extra: Partial<SystemMessage> = {}): string => manager.appendMessage({ role: "system", content: "s".repeat(chars), timestamp: Date.now(), ...extra }),
         user: (content: UserMessage["content"]): string => manager.appendMessage({ role: "user", content, timestamp: Date.now() }),
@@ -327,7 +323,6 @@ export function createHost(settings: TestSettings = {}): FakeHost {
     const handlers: Map<string, Handler[]> = new Map();
     const host: FakeHost = {
         settings: { decisionModel: DECISION_MODEL, ...settings },
-        tools: new Map(),
         /** Records given to `pi.appendUsage()`. */
         usages: [],
         load(factory: ExtensionFactory): FakeHost {
@@ -355,7 +350,6 @@ export function createHost(settings: TestSettings = {}): FakeHost {
         pi: {
             events: createEventBus(),
             on: (name: string, handler: Handler): void => { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
-            registerTool: (tool: ToolDefinition): void => { host.tools.set(tool.name, tool); },
             appendUsage: (record: UsageRecord): void => { host.usages.push(record); },
             getSettings: (): TestSettings => host.settings,
             getThinkingLevel: (): ReturnType<ExtensionAPI["getThinkingLevel"]> => "off",
@@ -449,13 +443,6 @@ export function newestSize(session: TestSession, firstKeptEntryId: string, draft
     return newestMessages(session, firstKeptEntryId, drafts).reduce((sum: number, message: AgentMessage): number => sum + spaceOf(message), 0);
 }
 
-/** 1-based number of the only archive line that contains `text`. */
-export function lineOf(archiveText: string, text: string): number {
-    const found: number[] = archiveText.split("\n").flatMap((line: string, index: number): number[] => (line.includes(text) ? [index + 1] : []));
-    assert.equal(found.length, 1, `one archive line contains ${JSON.stringify(text)}`);
-    return found[0];
-}
-
 /** Six large outputs and a small last turn. With a 15,000-token trigger, all scores at 0 leave a result that fits. */
 export function longSession(t: TestContext, options?: SessionOptions): LongSession {
     const session: TestSession = createSession(t, options);
@@ -538,8 +525,4 @@ export async function captureStderr(run: () => unknown): Promise<string> {
         process.stderr.write = write;
     }
     return output;
-}
-
-export function hasArchive(session: TestSession): boolean {
-    return existsSync(session.archiveDir);
 }

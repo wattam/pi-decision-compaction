@@ -3,11 +3,10 @@ import test, { type TestContext } from "node:test";
 import type { ClassifierAnswer, ClassifierChoiceAnswer, ClassifierChoiceQuestion, ToolCall } from "@earendil-works/pi-ai";
 import type { DecisionRequest, Scores } from "../classifier.ts";
 import { prune, type PruneResult } from "../prune.ts";
-import { buildArchive, readBranch, type Archive, type Item, type Part, type Transcript } from "../transcript.ts";
-import { answers, assertWithinLimits, byUnit, createSession, DECISION_MODEL, lineOf, lines, unitOf, type Decide, type LabelScores, type TestSession, type ToolIds } from "./helpers.ts";
+import { readBranch, type Item, type Part, type Transcript } from "../transcript.ts";
+import { answers, assertWithinLimits, byUnit, createSession, DECISION_MODEL, lines, unitOf, type Decide, type LabelScores, type TestSession, type ToolIds } from "./helpers.ts";
 
 type TranscriptEntry = Transcript["entries"][number];
-type Range = (from: number, to?: number) => string;
 
 interface RunOptions {
     tail: string;
@@ -23,7 +22,6 @@ interface Run {
     kind: PruneResult["kind"];
     /** Only a trimmed result has a text. */
     text: string;
-    archive: string;
     requests: DecisionRequest[];
     readonly units: string[];
 }
@@ -38,8 +36,7 @@ function questionOf(requests: DecisionRequest[], id: string): ClassifierChoiceQu
 async function run(
     session: TestSession, { tail, room = 1_000_000, scores, decide = byUnit(scores), unanswered = (): boolean => false, instructions, window = 262_144 }: RunOptions,
 ): Promise<Run> {
-    const archive: Archive = buildArchive(session.entries());
-    const transcript: Transcript = readBranch(session.branch(), archive);
+    const transcript: Transcript = readBranch(session.branch());
     const requests: DecisionRequest[] = [];
     const result: PruneResult = await prune({
         transcript, room, instructions, window, modelId: DECISION_MODEL,
@@ -51,35 +48,27 @@ async function run(
         },
     });
     return {
-        ...(result as PruneResult & { text: string }), archive: archive.text, requests,
+        ...(result as PruneResult & { text: string }), requests,
         /** The units asked about. Every one is asked about in two orders. */
         get units(): string[] { return [...new Set(requests.flatMap(({ questions }: DecisionRequest): string[] => Object.values(questions).map(unitOf)))]; },
     };
 }
 
-const L: Range = (from: number, to: number = from): string => `archive L${from}–${to}`;
-/** Archive range of a call with a one-line output: the call line, the output header and the output line. */
-const pairRange: (archive: string, ids: ToolIds) => string = (archive: string, { call }: ToolIds): string => {
-    const start: number = lineOf(archive, `[call ${call}]`);
-    return L(start, start + 2);
-};
-
 test("kept pieces are exact, cut pieces leave a line range and unneeded calls become one count", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("Fix the bug");
     const read: ToolIds = session.tool("read", { path: "a.ts" }, lines(60, "KEEP"), { text: "Looking." });
-    const listed: ToolIds = session.tool("bash", { command: "ls" }, lines(4, "DEAD-ONE"));
+    session.tool("bash", { command: "ls" }, lines(4, "DEAD-ONE"));
     session.tool("grep", { pattern: "x" }, lines(4, "DEAD-TWO"));
     const tail: string = session.user("next");
-    const archive: string = buildArchive(session.entries()).text;
     const expected: string = [
         "[user] Fix the bug",
         "[assistant] Looking.",
         '[tool_use: read {"path":"a.ts"}]',
         `[tool_result] ${lines(20, "KEEP")}`,
-        `[… lines 21–40 omitted (2000 chars); ${L(lineOf(archive, "021 KEEP"), lineOf(archive, "040 KEEP"))} …]`,
+        "[… lines 21–40 omitted (2000 chars) …]",
         lines(20, "KEEP", 41),
-        `[… 2 tool calls omitted (bash, grep); ${L(lineOf(archive, `[call ${listed.call}]`), lineOf(archive, "004 DEAD-TWO"))} …]`,
+        "[… 2 tool calls omitted (bash, grep) …]",
     ].join("\n");
     const scores: Scores = { [`${read.result}.1`]: { needed: 0.9 }, [`${read.result}.2`]: { needed: 0.1, gist: 0.1 }, [`${read.result}.3`]: { needed: 0.8 } };
     const result: Run = await run(session, { tail, room: expected.length, scores });
@@ -91,12 +80,11 @@ test("kept pieces are exact, cut pieces leave a line range and unneeded calls be
 test("repeated tool names are counted in the note", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("go");
-    const first: ToolIds = session.tool("bash", { command: "one" }, "x".repeat(300));
+    session.tool("bash", { command: "one" }, "x".repeat(300));
     session.tool("bash", { command: "two" }, "x".repeat(300));
     session.tool("read", { path: "a" }, "y".repeat(300));
-    const { text, archive }: Run = await run(session, { tail: session.user("next") });
-    const start: number = lineOf(archive, `[call ${first.call}]`);
-    assert.equal(text, `[user] go\n[… 3 tool calls omitted (bash ×2, read); ${L(start, start + 8)} …]`);
+    const { text }: Run = await run(session, { tail: session.user("next") });
+    assert.equal(text, "[user] go\n[… 3 tool calls omitted (bash ×2, read) …]");
 });
 
 test("only inputs, outputs and messages longer than 240 characters are scored, never those of the user", async (t: TestContext): Promise<void> => {
@@ -124,10 +112,10 @@ test("a needed probability of 0.02 restores a call, and a combined one of 0.5 on
     const at: ToolIds = session.tool("grep", { pattern: "b" }, "b".repeat(300));
     const gist: ToolIds = session.tool("bash", { command: "c" }, "c".repeat(300));
     const scores: Scores = { [below.result]: { needed: 0.019, gist: 0.47 }, [at.result]: { needed: 0.02 }, [gist.result]: { needed: 0.019, gist: 0.49 } };
-    const { text, archive }: Run = await run(session, { tail: session.user("next"), scores });
-    assert.ok(text.includes(`[… 1 tool call omitted (read); ${pairRange(archive, below)} …]`));
+    const { text }: Run = await run(session, { tail: session.user("next"), scores });
+    assert.ok(text.includes("[… 1 tool call omitted (read) …]"));
     assert.ok(text.includes(`[tool_result] ${"b".repeat(300)}`));
-    assert.ok(text.includes('[tool_use: bash {"command":"c"}]\n[tool_result] [… lines 1–1 omitted (300 chars); '));
+    assert.ok(text.includes('[tool_use: bash {"command":"c"}]\n[tool_result] [… lines 1–1 omitted (300 chars) …]'));
 });
 
 test("the lowest combined score is squeezed before an older more useful call", async (t: TestContext): Promise<void> => {
@@ -135,7 +123,7 @@ test("the lowest combined score is squeezed before an older more useful call", a
     const older: ToolIds = session.tool("read", { path: "a" }, "A".repeat(800));
     const newer: ToolIds = session.tool("grep", { path: "b" }, "B".repeat(800));
     const scores: Scores = { [older.result]: { needed: 0.1, gist: 0.8 }, [newer.result]: { needed: 0.6 } };
-    const { text }: Run = await run(session, { tail: session.user("next"), room: 170, scores });
+    const { text }: Run = await run(session, { tail: session.user("next"), room: 140, scores });
     assert.ok(text.includes('[tool_use: read {"path":"a"}]\n[tool_result] '));
     assert.ok(text.includes("1 tool call omitted (grep)"));
 });
@@ -150,19 +138,17 @@ test("tool calls are squeezed out before assistant texts are cut", async (t: Tes
 
 test("the first fitting reduction can follow a larger intermediate note", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
-    // Unscored calls tie at 1. The first call alone is shorter than its count note.
-    const tiny: ToolIds = session.tool("x", {}, "a");
+    // Unscored calls tie at 1. The first call without its output is shorter than its count note.
+    session.assistant([{ type: "toolCall", id: "tiny", name: "x", arguments: {} }], { stopReason: "toolUse" });
     session.tool("x", {}, "B".repeat(240));
     session.tool("x", {}, "C".repeat(240), { text: "Third." });
     session.user("separate");
-    const dead: ToolIds = session.tool("read", {}, "D".repeat(300));
+    session.tool("read", {}, "D".repeat(300));
     const tail: string = session.user("next");
-    const archive: string = buildArchive(session.entries()).text;
-    const start: number = lineOf(archive, `[call ${tiny.call}]`);
     const expected: string = [
-        `[… 2 tool calls omitted (x ×2); ${L(start, start + 5)} …]`,
+        "[… 2 tool calls omitted (x ×2) …]",
         "[assistant] Third.", "[tool_use: x {}]", `[tool_result] ${"C".repeat(240)}`, "[user] separate",
-        `[… 1 tool call omitted (read); ${pairRange(archive, dead)} …]`,
+        "[… 1 tool call omitted (read) …]",
     ].join("\n");
     const { text }: Run = await run(session, { tail, room: expected.length });
     assert.equal(text, expected);
@@ -175,10 +161,9 @@ test("a call squeezed out for space returns when it fits", async (t: TestContext
     // The unscored 240-character input makes the second call the expensive one.
     const large: ToolIds = session.tool("bash", { command: "b".repeat(226) }, "c".repeat(245), { text: "Two." });
     const tail: string = session.user("next");
-    const archive: string = buildArchive(session.entries()).text;
     const expected: string = [
         "[user] go", "[assistant] One.", '[tool_use: read {"path":"a.ts"}]', `[tool_result] ${"a".repeat(241)}`,
-        "[assistant] Two.", `[… 1 tool call omitted (bash); ${pairRange(archive, large)} …]`,
+        "[assistant] Two.", "[… 1 tool call omitted (bash) …]",
     ].join("\n");
     const scores: Scores = { [small.result]: { needed: 0.1, gist: 0.5 }, [large.result]: { needed: 0.9 } };
     const { text }: Run = await run(session, { tail, room: expected.length, scores });
@@ -191,11 +176,9 @@ test("combined probabilities are capped at 1, so equal calls are squeezed oldest
     const older: ToolIds = session.tool("read", { path: "a.ts" }, "a".repeat(500), { text: "One." });
     const newer: ToolIds = session.tool("grep", { path: "b.ts" }, "b".repeat(500), { text: "Two." });
     const tail: string = session.user("next");
-    const archive: string = buildArchive(session.entries()).text;
-    const output: number = lineOf(archive, "b".repeat(500));
     const expected: string = [
-        "[user] go", "[assistant] One.", `[… 1 tool call omitted (read); ${pairRange(archive, older)} …]`,
-        "[assistant] Two.", '[tool_use: grep {"path":"b.ts"}]', `[tool_result] [… lines 1–1 omitted (500 chars); ${L(output)} …]`,
+        "[user] go", "[assistant] One.", "[… 1 tool call omitted (read) …]",
+        "[assistant] Two.", '[tool_use: grep {"path":"b.ts"}]', `[tool_result] [… lines 1–1 omitted (500 chars) …]`,
     ].join("\n");
     const scores: Scores = { [older.result]: { needed: 0.7, gist: 0.7 }, [newer.result]: { needed: 1 } };
     const { text }: Run = await run(session, { tail, room: expected.length, scores });
@@ -221,9 +204,8 @@ test("a long output whose gist is needed keeps its first and last 300 characters
     const long: ToolIds = session.tool("read", { path: "a" }, "H".repeat(300) + "M".repeat(600) + "T".repeat(300), { text: "One." });
     const short: ToolIds = session.tool("read", { path: "b" }, "S".repeat(850), { text: "Two." });
     const scores: Scores = { [long.result]: { needed: 0.1, gist: 0.6 }, [short.result]: { needed: 0.1, gist: 0.5 } };
-    const { text, archive }: Run = await run(session, { tail: session.user("next"), room: 1_000, scores });
-    const line: number = lineOf(archive, "MMM");
-    assert.match(text, new RegExp(`\\[tool_result\\] H{300}\\s*\\[… lines 1–1 omitted \\(600 chars\\); ${L(line)} …\\]\\s*T{300}\\n`));
+    const { text }: Run = await run(session, { tail: session.user("next"), room: 1_000, scores });
+    assert.match(text, new RegExp(`\\[tool_result\\] H{300}\\s*\\[… lines 1–1 omitted \\(600 chars\\) …\\]\\s*T{300}\\n`));
     assert.ok(!text.includes("MM"));
     assert.ok(!text.includes("SS"), "an output of up to 900 characters gets no excerpt");
     assert.ok(text.length <= 1_000);
@@ -346,9 +328,9 @@ test("a cut tool input keeps its first 200 characters", async (t: TestContext): 
     session.user("go");
     const args: { content: string } = { content: "W".repeat(1_000) };
     const write: ToolIds = session.tool("write", args, "ok", { text: "Writing." });
-    const { text, archive }: Run = await run(session, { tail: session.user("next"), room: 700, scores: { [write.call]: { needed: 0.1, gist: 0.6 } } });
+    const { text }: Run = await run(session, { tail: session.user("next"), room: 600, scores: { [write.call]: { needed: 0.1, gist: 0.6 } } });
     const body: string = JSON.stringify(args);
-    assert.ok(text.includes(`[tool_use: write ${body.slice(0, 200)}\n[… lines 1–1 omitted (${body.length - 200} chars); ${L(lineOf(archive, `[call ${write.call}]`))} …]]\n[tool_result] ok`));
+    assert.ok(text.includes(`[tool_use: write ${body.slice(0, 200)}\n[… lines 1–1 omitted (${body.length - 200} chars) …]]\n[tool_result] ok`));
 });
 
 test("cuts never split a surrogate pair and their notes count what is left out", async (t: TestContext): Promise<void> => {
@@ -359,7 +341,7 @@ test("cuts never split a surrogate pair and their notes count what is left out",
     const output: string = `x${pairs}y`;
     const read: ToolIds = excerpted.tool("read", {}, output);
     const excerpt: Run = await run(excerpted, { tail: excerpted.user("next"), room: 800, scores: { [read.result]: scored } });
-    const note: string = `[… lines 1–1 omitted (${output.length - 598} chars); ${L(lineOf(excerpt.archive, output))} …]`;
+    const note: string = `[… lines 1–1 omitted (${output.length - 598} chars) …]`;
     assert.ok(excerpt.text.endsWith(`[tool_result] ${output.slice(0, 299)}\n${note}\n${output.slice(-299)}`));
 
     const written: TestSession = createSession(t);
@@ -367,13 +349,13 @@ test("cuts never split a surrogate pair and their notes count what is left out",
     const write: ToolIds = written.tool("write", args, "ok");
     const body: string = JSON.stringify(args);
     const input: Run = await run(written, { tail: written.user("next"), room: 600, scores: { [write.call]: scored } });
-    assert.ok(input.text.includes(`[tool_use: write ${body.slice(0, 199)}\n[… lines 1–1 omitted (${body.length - 199} chars); `));
+    assert.ok(input.text.includes(`[tool_use: write ${body.slice(0, 199)}\n[… lines 1–1 omitted (${body.length - 199} chars) …]`));
 
     const spoken: TestSession = createSession(t);
     spoken.assistant(`x${pairs}`);
     spoken.tool("bash", {}, "d".repeat(300));
     const { text }: Run = await run(spoken, { tail: spoken.user("next"), room: 500 });
-    assert.ok(text.startsWith(`[assistant] x${"😀".repeat(99)}\n[… lines 1–1 omitted (1802 chars); `));
+    assert.ok(text.startsWith(`[assistant] x${"😀".repeat(99)}\n[… lines 1–1 omitted (1802 chars) …]`));
     for (const result of [excerpt.text, input.text, text]) assert.ok(result.isWellFormed());
 });
 
@@ -418,8 +400,7 @@ test("the parts of an input are kept, excerpted and cut on their own", async (t:
     const body: string = JSON.stringify(args);
     const write: ToolIds = session.tool("write", args, "ok");
     const tail: string = session.user("next");
-    const line: string = L(lineOf(buildArchive(session.entries()).text, `[call ${write.call}]`));
-    const note: (chars: number) => string = (chars: number): string => `[… lines 1–1 omitted (${chars} chars); ${line} …]`;
+    const note: (chars: number) => string = (chars: number): string => `[… lines 1–1 omitted (${chars} chars) …]`;
     const expected: string = [
         `[user] go\n[tool_use: write ${body.slice(0, 200)}`, note(1_800),
         body.slice(2_000, 4_000),
@@ -444,23 +425,21 @@ test("a part whose exact text is not needed stays cut beside a needed part while
     const { text }: Run = await run(session, { tail: session.user("next"), scores });
     const body: string = JSON.stringify(args);
     const command: string = JSON.stringify(other);
-    assert.ok(text.includes(`[tool_use: write ${body}]\n[tool_result] [… lines 1–1 omitted (600 chars); `));
-    assert.ok(text.includes(`[tool_use: bash ${command.slice(0, 200)}\n[… lines 1–1 omitted (${command.length - 200} chars); `));
+    assert.ok(text.includes(`[tool_use: write ${body}]\n[tool_result] [… lines 1–1 omitted (600 chars) …]`));
+    assert.ok(text.includes(`[tool_use: bash ${command.slice(0, 200)}\n[… lines 1–1 omitted (${command.length - 200} chars) …]`));
     assert.ok(text.includes(`[tool_result] ${"B".repeat(600)}\n[tool_use: read {}]`));
     assert.ok(text.includes(lines(20, "READ", 21)) && !text.includes("001 READ") && !text.includes("041 READ"));
 });
 
 test("a cut that saves nothing is not made", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
-    const args: { q: string } = { q: "x".repeat(235) };
-    const call: ToolIds = session.tool("bash", args, "y".repeat(300));
-    assert.equal((await run(session, { tail: session.user("next"), scores: { [call.result]: { needed: 1 } } })).kind, "nothing");
-    const spoken: TestSession = createSession(t);
-    spoken.assistant("s".repeat(245));
-    spoken.tool("bash", {}, "d".repeat(300));
-    const tail: string = spoken.user("next");
-    assert.ok((await run(spoken, { tail })).text.startsWith(`[assistant] ${"s".repeat(245)}\n`));
-    assert.equal((await run(spoken, { tail, room: 300 })).kind, "over-limit");
+    // The first line is a part of its own and shorter than a note.
+    session.assistant(`${"s".repeat(40)}\n${"x".repeat(2_980)}`);
+    session.tool("bash", {}, "d".repeat(300));
+    const tail: string = session.user("next");
+    const expected: string = `[assistant] ${"s".repeat(40)}\n[… lines 2–2 omitted (2980 chars) …]\n[… 1 tool call omitted (bash) …]`;
+    assert.equal((await run(session, { tail, room: expected.length })).text, expected);
+    assert.equal((await run(session, { tail, room: expected.length - 1 })).kind, "over-limit");
 });
 
 test("assistant texts are cut by score, lowest first, and only as far as needed", async (t: TestContext): Promise<void> => {
@@ -469,17 +448,15 @@ test("assistant texts are cut by score, lowest first, and only as far as needed"
     const early: string = session.assistant("A".repeat(1_000));
     const middle: string = session.assistant(lines(60, "MIDDLE"));
     const late: string = session.assistant("C".repeat(1_000));
-    const dead: ToolIds = session.tool("bash", { command: "ls" }, "d".repeat(300));
+    session.tool("bash", { command: "ls" }, "d".repeat(300));
     const tail: string = session.user("next");
-    const archive: string = buildArchive(session.entries()).text;
-    const at: (text: string) => number = (text: string): number => lineOf(archive, text);
     const expected: string = [
         "[user] go", `[assistant] ${"A".repeat(1_000)}`,
         `[assistant] ${lines(20, "MIDDLE")}`,
-        `[… lines 21–40 omitted (1999 chars); ${L(at("021 MIDDLE"), at("040 MIDDLE"))} …]`,
+        "[… lines 21–40 omitted (1999 chars) …]",
         lines(20, "MIDDLE", 41),
-        `[assistant] ${"C".repeat(200)}`, `[… lines 1–1 omitted (800 chars); ${L(at("CCC"))} …]`,
-        `[… 1 tool call omitted (bash); ${pairRange(archive, dead)} …]`,
+        `[assistant] ${"C".repeat(200)}`, "[… lines 1–1 omitted (800 chars) …]",
+        "[… 1 tool call omitted (bash) …]",
     ].join("\n");
     const scores: Scores = { [early]: { needed: 0.4 }, [`${middle}.1`]: { needed: 0.3 }, [`${middle}.2`]: { needed: 0.1 }, [`${middle}.3`]: { gist: 0.3 }, [late]: { needed: 0.2 } };
     assert.equal((await run(session, { tail, room: expected.length, scores })).text, expected);
@@ -505,11 +482,11 @@ test("extension messages and branch summaries are labeled, scored and cut like a
     const extension: string = session.custom("notes", "E".repeat(1_000));
     const branch: string = session.manager.branchWithSummary(session.manager.getLeafId(), "B".repeat(1_000));
     const tail: string = session.user("next");
-    const { text, units, requests, archive }: Run = await run(session, { tail, room: 1_700 });
+    const { text, units, requests }: Run = await run(session, { tail, room: 1_700 });
     assert.deepEqual(units, [extension, branch]);
-    const note: (body: string) => string = (body: string): string => `[… lines 1–1 omitted (800 chars); ${L(lineOf(archive, body))} …]`;
+    const note: string = "[… lines 1–1 omitted (800 chars) …]";
     assert.equal(text, [
-        `[user] ${"U".repeat(1_000)}`, `[extension message] ${"E".repeat(200)}`, note("EEE"), `[summary of a left branch] ${"B".repeat(200)}`, note("BBB"),
+        `[user] ${"U".repeat(1_000)}`, `[extension message] ${"E".repeat(200)}`, note, `[summary of a left branch] ${"B".repeat(200)}`, note,
     ].join("\n"));
     assert.ok(requests[0].state.includes(`[extension message ${extension}] EEE`));
     assert.ok(requests[0].state.includes(`[summary of a left branch ${branch}]\nBBB`));
@@ -533,10 +510,10 @@ test("superseded text is cut without a question but stays in the request", async
     session.user("go");
     const older: ToolIds = session.tool("bash", { command: "cat a" }, "A".repeat(300));
     const newer: ToolIds = session.tool("bash", { command: "cat a b" }, `${"A".repeat(300)}\n${"B".repeat(300)}`);
-    const { text, units, requests, archive }: Run = await run(session, { tail: session.user("next"), decide: (): { needed: number } => ({ needed: 1 }) });
+    const { text, units, requests }: Run = await run(session, { tail: session.user("next"), decide: (): { needed: number } => ({ needed: 1 }) });
     assert.deepEqual(units, [newer.result]);
     assert.ok(requests[0].state.includes(`[output ${older.result}] bash\n${"A".repeat(300)}`));
-    assert.ok(text.startsWith(`[user] go\n[… 1 tool call omitted (bash); ${pairRange(archive, older)} …]\n[tool_use: bash`));
+    assert.ok(text.startsWith(`[user] go\n[… 1 tool call omitted (bash) …]\n[tool_use: bash`));
     assert.ok(text.includes("B".repeat(300)));
 });
 
@@ -548,7 +525,7 @@ test("copies of text in the unchanged tail are cut without any request", async (
     session.tool("read", { path: "a" }, "A".repeat(300));
     const { text, requests }: Run = await run(session, { tail });
     assert.equal(requests.length, 0);
-    assert.match(text, /^\[user\] go\n\[… 1 tool call omitted \(read\); .* …\]$/);
+    assert.equal(text, "[user] go\n[… 1 tool call omitted (read) …]");
 });
 
 test("of about equally needed outputs a file read gives way to one that cannot be fetched again", async (t: TestContext): Promise<void> => {
@@ -604,40 +581,37 @@ test("every request of a split session shows the user's goal and the later sessi
 test("harness lines are left out and do not end a note", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("go");
-    const first: ToolIds = session.tool("read", { path: "a" }, "a".repeat(300));
+    session.tool("read", { path: "a" }, "a".repeat(300));
     session.custom("harness", "[harness] status");
     session.tool("bash", { command: "ls" }, "b".repeat(300));
     session.custom("notes", "from an extension");
-    const { text, requests, archive }: Run = await run(session, { tail: session.user("next") });
-    const start: number = lineOf(archive, `[call ${first.call}]`);
-    // The range runs over the harness line between the two calls.
-    assert.equal(text, `[user] go\n[… 2 tool calls omitted (read, bash); ${L(start, start + 6)} …]\n[extension message] from an extension`);
+    const { text, requests }: Run = await run(session, { tail: session.user("next") });
+    assert.equal(text, "[user] go\n[… 2 tool calls omitted (read, bash) …]\n[extension message] from an extension");
     assert.ok(!requests[0].state.includes("[harness]"));
     assert.ok(requests[0].state.includes("from an extension"));
 });
 
-test("a note never spans archive lines of another branch", async (t: TestContext): Promise<void> => {
+test("neighboring calls share a note although another branch lies between them", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("go");
     const first: ToolIds = session.tool("read", { path: "a" }, "a".repeat(300));
     session.user("foreign one");
     session.manager.branch(first.result);
-    const second: ToolIds = session.tool("grep", { pattern: "b" }, "b".repeat(300));
-    const { text, requests, archive }: Run = await run(session, { tail: session.user("next") });
-    assert.equal(text, `[user] go\n[… 1 tool call omitted (read); ${pairRange(archive, first)} …]\n[… 1 tool call omitted (grep); ${pairRange(archive, second)} …]`);
+    session.tool("grep", { pattern: "b" }, "b".repeat(300));
+    const { text, requests }: Run = await run(session, { tail: session.user("next") });
+    assert.equal(text, "[user] go\n[… 2 tool calls omitted (read, grep) …]");
     assert.ok(!requests[0].state.includes("foreign"));
 });
 
-test("a call and its output on both sides of another branch get separate notes", async (t: TestContext): Promise<void> => {
+test("a call and its output count once although another branch lies between them", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     session.user("go");
     const assistant: string = session.assistant([{ type: "toolCall", id: "split", name: "read", arguments: { path: "a" } }], { stopReason: "toolUse" });
     session.user("foreign");
     session.manager.branch(assistant);
-    const result: string = session.result("split", "read", "a".repeat(300));
-    const { text, archive }: Run = await run(session, { tail: session.user("next") });
-    const output: number = lineOf(archive, `[output ${result}]`);
-    assert.equal(text, `[user] go\n[… 1 tool call omitted (read); ${L(lineOf(archive, `[call ${assistant}.c1]`))} …]\n[… output of 1 tool call omitted (read); ${L(output, output + 1)} …]`);
+    session.result("split", "read", "a".repeat(300));
+    const { text }: Run = await run(session, { tail: session.user("next") });
+    assert.equal(text, "[user] go\n[… 1 tool call omitted (read) …]");
 });
 
 test("a ! command is rendered as a tool call", async (t: TestContext): Promise<void> => {
@@ -655,11 +629,11 @@ test("a mixed note counts only outputs whose calls are outside its range", async
     session.assistant(calls);
     const results: string[] = [0, 3, 1, 2].map((i: number): string => session.result(calls[i].id, calls[i].name, String(i).repeat(300)));
     const expected: string = [
-        `[… 1 tool call omitted (read); ${L(1)} …]`,
+        "[… 1 tool call omitted (read) …]",
         "[tool_use: write {}]",
-        `[… 2 tool calls omitted (grep, read); output of 1 tool call omitted (read); ${L(3, 8)} …]`,
+        "[… 2 tool calls omitted (grep, read); output of 1 tool call omitted (read) …]",
         `[tool_result] ${"1".repeat(300)}`,
-        `[… output of 1 tool call omitted (grep); ${L(11, 12)} …]`,
+        "[… output of 1 tool call omitted (grep) …]",
     ].join("\n");
     const options: { tail: string; scores: Scores } = { tail: session.user("next"), scores: { [results[2]]: { needed: 1 } } };
     assert.equal((await run(session, { ...options, room: expected.length })).text, expected);
@@ -669,7 +643,7 @@ test("a mixed note counts only outputs whose calls are outside its range", async
 test("selecting alternating parts does not rescan every output run per change", async (t: TestContext): Promise<void> => {
     const session: TestSession = createSession(t);
     const { result }: ToolIds = session.tool("read", {}, "x".repeat(400_000));
-    const transcript: Transcript = readBranch(session.branch(), buildArchive(session.entries()));
+    const transcript: Transcript = readBranch(session.branch());
     const item: Item | undefined = transcript.entries.at(-1)?.items[0];
     assert.ok(item);
     let reads: number = 0;

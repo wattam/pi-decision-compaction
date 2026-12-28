@@ -96,8 +96,7 @@ function answerSize({ criteria }: ClassifierChoiceQuestion): number {
 }
 
 function planQuestion(id: string, { type, instructions, criteria }: ClassifierChoiceQuestion): PlannedQuestion {
-    const labels = Object.entries(criteria).map(([label, text]) => [label, withoutMediaUrls(text)]);
-    const question: ClassifierChoiceQuestion = { type, instructions: withoutMediaUrls(instructions), criteria: Object.fromEntries(labels) };
+    const question: ClassifierChoiceQuestion = { type, instructions: withoutMediaUrls(instructions), criteria };
     // Count the key and colon here. Separators belong only between entries.
     return { id, question, size: weigh(JSON.stringify(id)) + weigh(JSON.stringify(question)) + 1 + answerSize(question) };
 }
@@ -172,7 +171,7 @@ export function planRequests(
     const total = Math.floor(window * WINDOW_SHARE) * CHARS_PER_TOKEN;
     const stateTarget = Math.floor(total * STATE_SHARE);
     const outlines = rankOutlines(blocks);
-    const outlineTarget = outlines.length > 0 ? Math.floor(total * OUTLINE_SHARE) : 0;
+    const outlineTarget = Math.floor(total * OUTLINE_SHARE);
     const groupTarget = stateTarget - outlineTarget;
     const start = withoutMediaUrls(head);
     // The head touches the first block. Only subsequent blocks need a separator.

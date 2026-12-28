@@ -1,11 +1,10 @@
 import { getCurrentSystemMessage, type SystemMessage } from "@earendil-works/pi-ai";
-import { buildSessionProjection, sessionEntryToContextMessages, type ExtensionContext, type FileOperations, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { archivePath, writeArchive } from "./archive.ts";
+import { buildSessionProjection, sessionEntryToContextMessages, type CompactionEntry, type ExtensionContext, type FileOperations, type SessionBoundaryDraft, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ask, type Meter, type Scores } from "./classifier.ts";
 import type { DecisionModel } from "./config.ts";
 import { collectFileOps } from "./pi-compaction.ts";
 import { prune } from "./prune.ts";
-import { buildArchive, editedBranch, messageChars, readBranch, systemChars, type AgentMessage } from "./transcript.ts";
+import { editedBranch, messageChars, readBranch, systemChars, type AgentMessage } from "./transcript.ts";
 
 /** Share of the limit for the newest messages. */
 const TAIL_SHARE = 0.25;
@@ -18,9 +17,9 @@ const MIN_DENSITY = 1;
 const MAX_DENSITY = 6;
 
 export interface OwnDetails {
-    version: 1;
+    /** Version 2 decision compactions hold the complete message for the model. Pi wraps those of version 1. */
+    version: 1 | 2;
     kind: "decision" | "pi";
-    archive?: string;
 }
 /** Scores in the order of `labels`, by question ID. Questions without a valid answer are left out. */
 export interface SavedScores {
@@ -40,7 +39,7 @@ export interface Fallback {
     attempt?: Attempt;
 }
 /** What is written to `details.decisionCompaction`. Only the fields of `OwnDetails` are read again. */
-export type SavedDetails = (OwnDetails & { kind: "decision"; attempt: Attempt }) | (OwnDetails & { kind: "pi" } & Fallback);
+export type SavedDetails = { version: 2; kind: "decision"; attempt: Attempt } | ({ version: 2; kind: "pi" } & Fallback);
 export interface FileLists {
     readFiles: string[];
     modifiedFiles: string[];
@@ -59,9 +58,7 @@ export interface DecisionInput {
 }
 export type DecisionOutcome =
     | { kind: "none"; reason: string }
-    | { kind: "done"; summary: string; firstKeptEntryId: string; files: FileLists; archive: string };
-
-export class ArchiveError extends Error {}
+    | { kind: "done"; summary: string; firstKeptEntryId: string; files: FileLists };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -80,10 +77,15 @@ export function fileLists(details: unknown): FileLists {
 /** The details of a compaction made by this extension. */
 export function ownDetails(entry: SessionEntry): OwnDetails | undefined {
     if (entry.type !== "compaction" || !isRecord(entry.details) || !isRecord(entry.details.decisionCompaction)) return undefined;
-    const { version, kind, archive } = entry.details.decisionCompaction;
-    if (version !== 1 || (kind !== "decision" && kind !== "pi")) return undefined;
-    if (archive !== undefined && typeof archive !== "string") return undefined;
-    return { version, kind, ...(archive === undefined ? {} : { archive }) };
+    const { version, kind } = entry.details.decisionCompaction;
+    if ((version !== 1 && version !== 2) || (kind !== "decision" && kind !== "pi")) return undefined;
+    return { version, kind };
+}
+
+/** Whether the summary of an entry is the complete message for the model. */
+export function isTranscript(entry: SessionEntry): boolean {
+    const own = ownDetails(entry);
+    return own?.version === 2 && own.kind === "decision";
 }
 
 function savedScores(scores: Scores): SavedScores {
@@ -157,23 +159,28 @@ function listFiles(entries: Visible[]): FileLists {
     return { readFiles: [...files.read].filter((path) => !modified.has(path)).sort(), modifiedFiles: [...modified].sort() };
 }
 
-/** The exact suffix Pi also appends to its own summaries. */
-export function fileSuffix({ readFiles, modifiedFiles }: FileLists): string {
-    const read = readFiles.length ? `\n\n<read-files>\n${readFiles.join("\n")}\n</read-files>` : "";
-    const modified = modifiedFiles.length ? `\n\n<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>` : "";
-    return read + modified;
+const INTRODUCTION = "The conversation history before this point was compacted into the following transcript.\n\n"
+    + "- Tool inputs and outputs were truncated.\n"
+    + "- User messages were preserved in full.\n"
+    + "- Some assistant and extension messages were removed.";
+const TRANSCRIPT_END = "\n\n</transcript>";
+
+function fileSection(tag: string, paths: string[]): string {
+    return paths.length ? `\n\n<${tag}>\n${paths.join("\n")}\n</${tag}>` : "";
 }
 
-function formatSummary(text: string, archive: string, files: FileLists): string {
-    const sections = [
-        "What follows is not a summary. It is the session before this point in its own words, cut to size: parts of tool outputs, tool inputs and, for lack of space, messages of the assistant and of extensions were taken out. "
-        + "The user's messages are complete. "
-        + "A note in square brackets marks each cut and gives its lines in the session archive, where the full text still is.\n"
-        + "To get something back, call the recall tool with plain questions. It returns the original passages that answer them. "
-        + `The archive is the file ${archive}, readable by line number.`,
-        `<session>\n${text}\n</session>`,
-    ];
-    return sections.join("\n\n") + fileSuffix(files);
+/** The complete message for the model. */
+function formatTranscript(text: string, { modifiedFiles }: FileLists): string {
+    return `${INTRODUCTION}\n\n<transcript>\n\n<session>\n${text}\n</session>${fileSection("modified-files", modifiedFiles)}${TRANSCRIPT_END}`;
+}
+
+/** The summary of a compaction without the file lists that were appended to it. Equal text elsewhere in it stays. */
+export function withoutFileLists(entry: CompactionEntry): string {
+    const { summary, details } = entry;
+    const { readFiles, modifiedFiles } = fileLists(details);
+    const modified = fileSection("modified-files", modifiedFiles);
+    const [lists, end] = isTranscript(entry) ? [modified, TRANSCRIPT_END] : [fileSection("read-files", readFiles) + modified, ""];
+    return lists && summary.endsWith(lists + end) ? summary.slice(0, -(lists + end).length) + end : summary;
 }
 
 /** What the chat model's tokens hold, measured on the session. */
@@ -235,8 +242,7 @@ export function keptSize(ctx: ExtensionContext, trigger: number, keepShare: numb
 export async function compactByDecision({ ctx, model, trigger, keepShare, atTurnEnd, drafts, instructions, signal, attempt }: DecisionInput): Promise<DecisionOutcome> {
     const { sessionManager, modelRegistry } = ctx;
     const branch = sessionManager.getBranch();
-    const archive = buildArchive(sessionManager.getEntries());
-    const transcript = readBranch(branch, archive, drafts);
+    const transcript = readBranch(branch, drafts);
     // Both lists have one element per branch entry except compactions, so they share indexes.
     const entries = visibleEntries(branch, drafts);
 
@@ -246,11 +252,9 @@ export async function compactByDecision({ ctx, model, trigger, keepShare, atTurn
     if (tail === undefined) return { kind: "none", reason: "no newest messages can stay unchanged" };
     if (!transcript.entries.slice(0, tail).some(({ items }) => items.length > 0)) return { kind: "none", reason: "nothing is before the newest messages" };
 
-    const sessionId = sessionManager.getSessionId();
-    const path = archivePath(sessionId);
     const files = listFiles(entries.slice(0, tail));
     const tailChars = entries.slice(tail).reduce((sum, { chars }) => sum + chars, draftChars);
-    const room = limit - (atTurnEnd ? TURN_END_RESERVE : 0) - tailChars - formatSummary("", path, files).length;
+    const room = limit - (atTurnEnd ? TURN_END_RESERVE : 0) - tailChars - formatTranscript("", files).length;
     if (room <= 0) return { kind: "none", reason: "the newest messages leave no room" };
 
     const result = await prune({
@@ -263,10 +267,5 @@ export async function compactByDecision({ ctx, model, trigger, keepShare, atTurn
     });
     if (result.kind !== "trimmed") return { kind: "none", reason: result.kind === "nothing" ? "nothing would be cut" : "the result is over the limit" };
     signal?.throwIfAborted();
-    try {
-        writeArchive(sessionId, archive.text);
-    } catch (error) {
-        throw new ArchiveError(`the archive could not be written: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    return { kind: "done", summary: formatSummary(result.text, path, files), firstKeptEntryId: entries[tail].id, files, archive: path };
+    return { kind: "done", summary: formatTranscript(result.text, files), firstKeptEntryId: entries[tail].id, files };
 }

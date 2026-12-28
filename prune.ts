@@ -89,8 +89,6 @@ const CRITERIA = {
     dead: "Nothing: a dead end, a duplicate, superseded by a newer output of the same thing, routine success output, or already fully used.",
 };
 
-const archiveLines = ([from, to]: [number, number]) => `archive L${from}–${to}`;
-
 function collect(transcript: Transcript, tail: number): { cells: Cell[]; pairs: Pair[]; units: Unit[] } {
     const cells: Cell[] = [];
     const pairs: Pair[] = [];
@@ -214,7 +212,7 @@ function partRun({ item, units }: Cell, first: number, last: number): Piece[] {
     const level = units[first]?.level ?? "whole";
     const { from } = start;
     const to = trimmedEnd(body, from, end.to);
-    const note = (chars: number) => `[… lines ${start.lines[0]}–${end.lines[1]} omitted (${chars} chars); ${archiveLines([start.archive[0], end.archive[1]])} …]`;
+    const note = (chars: number) => `[… lines ${start.lines[0]}–${end.lines[1]} omitted (${chars} chars) …]`;
     const prefix = first === 0 ? frameOf(item)[0] : "\n";
     if (level === "whole") return [prefix, { from, to }];
     if (level === "cut") {
@@ -310,14 +308,13 @@ interface Run {
     calls: Map<string, number>;
     /** Results whose matching call is not in this run. */
     outputs: Cell[];
-    archive: [number, number];
 }
 
 function runOf(cell: Cell): Run {
     const { index, item } = cell;
     const calls = new Map<string, number>();
     if (item.kind === "call") calls.set(item.toolName ?? "", 1);
-    return { first: index, last: index, calls, outputs: item.kind === "result" ? [cell] : [], archive: item.archive };
+    return { first: index, last: index, calls, outputs: item.kind === "result" ? [cell] : [] };
 }
 
 function addNames(left: Map<string, number>, right: Map<string, number>): Map<string, number> {
@@ -334,7 +331,6 @@ function joinRuns(left: Run | undefined, right: Run | undefined): Run | undefine
             const call = pair?.cells[0];
             return call?.item.kind !== "call" || call.index < left.first;
         })),
-        archive: [Math.min(left.archive[0], right.archive[0]), Math.max(left.archive[1], right.archive[1])],
     };
 }
 
@@ -344,7 +340,7 @@ function omitted(names: Map<string, number>): string {
     return `${count} tool call${count === 1 ? "" : "s"} omitted (${list})`;
 }
 
-function noteOf({ calls, outputs, archive }: Run): string {
+function noteOf({ calls, outputs }: Run): string {
     const clauses = [];
     if (calls.size) clauses.push(omitted(calls));
     if (outputs.length) {
@@ -352,7 +348,7 @@ function noteOf({ calls, outputs, archive }: Run): string {
         for (const { item: { toolName = "" } } of outputs) names.set(toolName, (names.get(toolName) ?? 0) + 1);
         clauses.push(`output of ${omitted(names)}`);
     }
-    return `[… ${clauses.join("; ")}; ${archiveLines(archive)} …]`;
+    return `[… ${clauses.join("; ")} …]`;
 }
 
 /** Keeps the exact length of the rendered text while cells change. Every rendered cell and every note counts one line end. */
@@ -450,9 +446,7 @@ class Layout {
     }
 
     private sharesRun(left: number, right: number): boolean {
-        const a = this.cells[left];
-        const b = this.cells[right];
-        return Boolean(a?.reduced && b?.reduced) && a.item.segment === b.item.segment;
+        return Boolean(this.cells[left]?.reduced && this.cells[right]?.reduced);
     }
 
     private addRun(run: Run | undefined): void {

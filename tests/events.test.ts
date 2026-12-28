@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { readdirSync, writeFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { getCurrentSystemMessage, type AssistantMessage, type ClassifierResult, type Message, type SystemMessage, type ToolCall, type Usage } from "@earendil-works/pi-ai";
 import {
@@ -8,12 +7,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { combineUsage } from "../classifier.ts";
 import type { DecisionModel } from "../config.ts";
-import type { Attempt, Fallback, OwnDetails, SavedDetails } from "../decision-compaction.ts";
+import type { Fallback, SavedDetails } from "../decision-compaction.ts";
 import extension from "../index.ts";
 import type { AgentMessage } from "../transcript.ts";
 import harness from "./fixtures/harness.ts";
 import {
-    answers, assertWithinLimits, byUnit, captureStderr, chatModel, compactionOf, createContext, createHost, createRegistry, createSession, DECISION_MODEL, decisionModel, hasArchive, lines, longSession, newestSize, partialBatch,
+    answers, assertWithinLimits, byUnit, captureStderr, chatModel, compactionOf, createContext, createHost, createRegistry, createSession, DECISION_MODEL, decisionModel, lines, longSession, newestSize, partialBatch,
     promptly, resultOf, settle, SMALL_TRIGGER, spaceOf, turnEndEvent, usageOf, type ChatModel, type ContextOptions, type FakeContext, type FakeHost, type HostEvent, type LongSession, type Notice, type OwnCompaction, type PartialBatch,
     type RecordedRequest, type Reply, type TestClassifierContext, type TestRegistry, type TestSession, type TestSettings, type ToolIds, type TurnEndOverrides, type TurnEndRun,
 } from "./helpers.ts";
@@ -140,7 +139,7 @@ test("exactly 500 characters are reserved in either harness order and none for m
     const note: NoteDraft = { type: "custom_message", customType: "notes", content: "n".repeat(160), display: true };
     const registry: TestRegistry = createRegistry({ decide: byUnit({ [keep.result]: { needed: 1 } }) });
     const manual: Started = await start(t, { session, registry });
-    // Measure the fixed introduction, archive path, file lists and cut note once. Only user text grows.
+    // Measure the fixed text, file lists and cut note once. Only user text grows.
     const baseline: OwnCompaction = compactionOf((await beforeCompact(manual, { reason: "manual" })).result?.compaction);
     assert.equal(baseline.firstKeptEntryId, last.assistant);
     assert.ok(baseline.summary.includes(candidate));
@@ -307,7 +306,6 @@ test("a failed request warns once and starts Pi compaction at the same point", a
     await nextTurn(run);
     await nextTurn(run);
     assert.deepEqual(run.ctx.notices, [{ message: "pi-decision-compaction: HTTP 429; fell back to Pi compaction.", type: "warning" }]);
-    assert.equal(hasArchive(run.session), false);
 });
 
 test("the selected classifier ID and window govern decision request splitting", async (t: TestContext): Promise<void> => {
@@ -347,7 +345,6 @@ test("a failed request discards partial scores and starts Pi compaction without 
     const { drafts }: TurnEndRun = await promptly(run.turnEnd());
     assert.deepEqual(drafts.map(kindOf), ["pi"]);
     assert.ok(compactionOf(drafts[0]).summary.includes("PI SUMMARY"));
-    assert.equal(hasArchive(session), false);
     await batch.checkCancellation();
     await nextTurn(run);
     assert.deepEqual(run.ctx.notices, [{ type: "warning", message: `pi-decision-compaction: ${batch.reason}; fell back to Pi compaction.` }]);
@@ -376,16 +373,6 @@ test("a Pi compaction that fails or is cancelled at turn end shows the failure w
     }
 });
 
-test("a failed archive write warns once and starts Pi compaction", async (t: TestContext): Promise<void> => {
-    const run: Started = await start(t);
-    writeFileSync(run.session.archiveDir, "a file blocks the directory");
-    const { drafts }: TurnEndRun = await run.turnEnd();
-    assert.equal(kindOf(drafts[0]), "pi");
-    await nextTurn(run);
-    assert.equal(run.ctx.notices.length, 1);
-    assert.match(run.ctx.notices[0].message, /the archive could not be written: /);
-});
-
 test("Pi compaction runs silently when decision compaction does not apply", async (t: TestContext): Promise<void> => {
     const crowded: LongSession = longSession(t);
     crowded.user("u".repeat(LIMIT));
@@ -407,19 +394,42 @@ test("Pi compaction runs silently when decision compaction does not apply", asyn
     }
 });
 
-test("a --no-session session uses Pi compaction at the same trigger and writes no file", async (t: TestContext): Promise<void> => {
-    const session: LongSession = longSession(t, { persisted: false });
-    const run: Started = await start(t, { session });
-    const [draft]: SessionBoundaryDraft[] = (await run.turnEnd()).drafts;
-    assert.deepEqual(compactionOf(draft).details.decisionCompaction, { version: 1, kind: "pi", reason: "the session is not saved" });
-    assert.equal(run.registry.requests.length, 0);
+test("a --no-session session is compacted by decision at the same trigger", async (t: TestContext): Promise<void> => {
+    const run: Started = await start(t, { session: longSession(t, { persisted: false }) });
+    assert.deepEqual((await run.turnEnd()).drafts.map(kindOf), ["decision"]);
+    assert.equal(run.registry.requests.length, 2);
     assert.deepEqual(run.ctx.notices, []);
-    assert.deepEqual(readdirSync(session.agentDir), []);
-    const manual: { result: SessionBeforeCompactResult | undefined; event: CompactEvent } = await beforeCompact(run, { reason: "manual" });
-    assert.equal(manual.result, undefined);
-    assert.equal(run.registry.requests.length, 0);
+    assert.equal(kindOf((await beforeCompact(run, { reason: "manual" })).result?.compaction), "decision");
     run.ctx.tokens = TRIGGER - 1;
     assert.deepEqual((await run.turnEnd()).drafts, []);
+});
+
+type SavedCompaction = [summary: string, version: 1 | 2, kind: "decision" | "pi"];
+
+test("only the latest compaction in the new form is sent without Pi's wrapper", async (t: TestContext): Promise<void> => {
+    const current: SavedCompaction = ["NEW", 2, "decision"];
+    const fallback: SavedCompaction = ["PI", 2, "pi"];
+    const cases: [name: string, saved: SavedCompaction[], shown: string, unwrapped: boolean][] = [
+        ["new form", [current], "NEW", true],
+        ["text changed by another extension", [current], "CHANGED", false],
+        ["saved before the change", [["OLD", 1, "decision"]], "OLD", false],
+        ["Pi fallback", [fallback], "PI", false],
+        ["Pi fallback after the new form", [current, fallback], "PI", false],
+    ];
+    for (const [name, saved, shown, unwrapped] of cases) {
+        const session: LongSession = longSession(t);
+        for (const [summary, version, kind] of saved) session.manager.appendCompaction(summary, session.last.assistant, 10, { decisionCompaction: { version, kind } }, true);
+        const { host, ctx }: Started = await start(t, { session, registry: unusable() });
+        const messages: AgentMessage[] = [
+            { role: "system", content: "prompt", timestamp: 1 },
+            { role: "compactionSummary", summary: shown, tokensBefore: 10, timestamp: 5 },
+            { role: "user", content: "next", timestamp: 6 },
+            { role: "system", content: "later", timestamp: 7 },
+        ];
+        const result: { messages?: AgentMessage[] } | undefined = (await host.emit({ type: "context_with_system", messages }, ctx)) as { messages?: AgentMessage[] } | undefined;
+        const sent: AgentMessage = unwrapped ? { role: "user", content: [{ type: "text", text: "NEW" }], timestamp: 5 } : messages[1];
+        assert.deepEqual(result?.messages ?? messages, [messages[0], sent, ...messages.slice(2)], name);
+    }
 });
 
 test("nothing happens when neither compaction has anything to compact", async (t: TestContext): Promise<void> => {
@@ -519,15 +529,15 @@ test("/compact instructions are part of the scoring request", async (t: TestCont
 });
 
 test("a failed decision compaction leaves Pi's own compaction running with the inherited file lists", async (t: TestContext): Promise<void> => {
-    const session: LongSession = longSession(t);
-    session.manager.appendCompaction("TRIMMED", session.last.assistant, 10, {
-        readFiles: ["early.ts"], modifiedFiles: ["changed.ts"], decisionCompaction: { version: 1, kind: "decision", archive: "/archive", cut: {} },
-    }, true);
-    session.assistant("More work.");
-    const run: Started = await start(t, { session, registry: failing() });
-    const { result, event }: { result: SessionBeforeCompactResult | undefined; event: CompactEvent } = await beforeCompact(run, { reason: "overflow" });
-    assert.equal(result, undefined);
-    assert.deepEqual(event.preparation.fileOps, { read: new Set(["early.ts"]), written: new Set(), edited: new Set(["changed.ts"]) });
+    for (const decisionCompaction of [{ version: 1, kind: "decision", archive: "/archive", cut: {} }, { version: 2, kind: "decision" }]) {
+        const session: LongSession = longSession(t);
+        session.manager.appendCompaction("TRIMMED", session.last.assistant, 10, { readFiles: ["early.ts"], modifiedFiles: ["changed.ts"], decisionCompaction }, true);
+        session.assistant("More work.");
+        const run: Started = await start(t, { session, registry: failing() });
+        const { result, event }: { result: SessionBeforeCompactResult | undefined; event: CompactEvent } = await beforeCompact(run, { reason: "overflow" });
+        assert.equal(result, undefined);
+        assert.deepEqual(event.preparation.fileOps, { read: new Set(["early.ts"]), written: new Set(), edited: new Set(["changed.ts"]) });
+    }
 });
 
 test("files of shell commands reach the lists of the compaction that Pi continues", async (t: TestContext): Promise<void> => {
@@ -562,8 +572,9 @@ test("a decision compaction carries its usage and its record at both events", as
         assert.equal(usage.input, 200);
         const saved: SavedDetails = details.decisionCompaction;
         assert.ok(saved.kind === "decision" && saved.attempt?.scores);
-        const { kind, archive, attempt }: OwnDetails & { kind: "decision"; attempt: Attempt } = saved;
-        assert.deepEqual([kind, archive], ["decision", run.session.archiveFile]);
+        assert.deepEqual(Object.keys(saved).sort(), ["attempt", "kind", "version"]);
+        assert.equal(saved.version, 2);
+        const { attempt }: Extract<SavedDetails, { kind: "decision" }> = saved;
         assert.deepEqual([attempt.model, attempt.requests, attempt.usage], [DECISION_MODEL, 2, usage]);
         assert.ok(Number.isInteger(attempt.durationMs) && attempt.durationMs >= 0);
         assert.deepEqual(Object.keys(saved.attempt.scores.byId), Object.keys(run.registry.requests[0].questions));

@@ -4,7 +4,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { combineUsage } from "./classifier.ts";
 import type { CompactionLimits } from "./config.ts";
-import { fileLists, fileSuffix, isRecord, ownDetails, type Fallback, type SavedDetails } from "./decision-compaction.ts";
+import { fileLists, isRecord, ownDetails, withoutFileLists, type Fallback, type SavedDetails } from "./decision-compaction.ts";
 import { shellFiles } from "./shell-files.ts";
 import type { AgentMessage } from "./transcript.ts";
 
@@ -55,10 +55,7 @@ export function inheritFileOps(branch: SessionEntry[], preparation: Preparation)
     if (!entry) return;
     if (ownDetails(entry)) addFileLists(entry.details, preparation.fileOps);
     else if (entry.fromHook) return;
-    const { previousSummary } = preparation;
-    if (previousSummary !== entry.summary) return;
-    const suffix = fileSuffix(fileLists(entry.details));
-    if (suffix && previousSummary.endsWith(suffix)) preparation.previousSummary = previousSummary.slice(0, -suffix.length);
+    if (preparation.previousSummary === entry.summary) preparation.previousSummary = withoutFileLists(entry);
 }
 
 /** The branch with the draft edits appended as if they were saved. */
@@ -130,7 +127,7 @@ export async function runPiCompaction(
         }),
         undefined, manager.getRetrySettings(),
     );
-    const decisionCompaction: SavedDetails = { version: 1, kind: "pi", ...fallback };
+    const decisionCompaction: SavedDetails = { version: 2, kind: "pi", ...fallback };
     return {
         type: "compaction", summary, firstKeptEntryId, usage: combineUsage(fallback.attempt?.usage, usage),
         details: { ...(isRecord(details) ? details : {}), ...fileLists(details), decisionCompaction },

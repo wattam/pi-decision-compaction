@@ -107,10 +107,10 @@ async function start(t: TestContext, { settings, registry = createRegistry(), ha
     return { ctx, host };
 }
 
-test("startup with a usable decision model is silent and registers recall", async (t: TestContext): Promise<void> => {
+test("startup with a usable decision model is silent", async (t: TestContext): Promise<void> => {
     const { ctx, host }: Started = await start(t);
     assert.deepEqual(ctx.notices, []);
-    assert.deepEqual([...host.tools.keys()], ["recall"]);
+    assert.deepEqual(statusOf(host, ctx), { mode: "decision", trigger: 200_000, limit: 70_000 });
 });
 
 const unusable: Record<string, { options: StartOptions; reason: RegExp }> = {
@@ -120,13 +120,13 @@ const unusable: Record<string, { options: StartOptions; reason: RegExp }> = {
     "a 65,536-token window": { options: { registry: createRegistry({ model: decisionModel({ contextWindow: 65_536 }) }) }, reason: /65536 tokens; at least 262144/ },
 };
 for (const [name, { options, reason }] of Object.entries(unusable)) {
-    test(`startup with ${name} shows one warning and does not register recall`, async (t: TestContext): Promise<void> => {
+    test(`startup with ${name} shows one warning`, async (t: TestContext): Promise<void> => {
         const { ctx, host }: Started = await start(t, options);
         assert.equal(ctx.notices.length, 1);
         assert.equal(ctx.notices[0].type, "warning");
         assert.match(ctx.notices[0].message, reason);
         assert.match(ctx.notices[0].message, /Pi compaction will be used/);
-        assert.equal(host.tools.size, 0);
+        assert.equal(statusOf(host, ctx).mode, "pi");
     });
 }
 
@@ -139,7 +139,6 @@ test("startup delivers each configuration warning once and uses the defaults", a
         const { ctx, host }: Started = await start(t, { settings: { decisionCompaction } });
         assert.equal(ctx.notices.length, fields.length);
         for (const field of fields) assert.equal(ctx.notices.filter(({ message, type }: Notice): boolean => type === "warning" && message.includes(`"${field}"`)).length, 1);
-        assert.ok(host.tools.has("recall"));
         assert.deepEqual(statusOf(host, ctx), { mode: "decision", trigger: 200_000, limit: 70_000 });
     }
 });
@@ -168,16 +167,13 @@ test("changed settings apply only after the next session start", async (t: TestC
     };
     host.settings = { ...host.settings, decisionCompaction: { triggerTokens: 50_000, keepShare: 0.6, decisionModel: "fixture/new" } };
     assert.deepEqual(statusOf(host, ctx), { mode: "decision", trigger: 100_000, limit: 35_000 });
-    assert.ok(host.tools.has("recall"));
     const missing: FakeHost = await reload(host);
     assert.deepEqual(statusOf(missing, ctx), { mode: "pi", trigger: 50_000 });
-    assert.equal(missing.tools.has("recall"), false);
     assert.equal(ctx.notices.length, 1);
     assert.match(ctx.notices[0].message, /fixture\/new/);
     ctx.modelRegistry = createRegistry({ model: decisionModel({ id: "fixture/new" }) });
     const reloaded: FakeHost = await reload(missing);
     assert.deepEqual(statusOf(reloaded, ctx), { mode: "decision", trigger: 50_000, limit: 30_000 });
-    assert.ok(reloaded.tools.has("recall"));
     assert.equal(ctx.notices.length, 1);
 });
 
