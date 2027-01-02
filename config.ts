@@ -84,6 +84,6 @@ export function contextWindowOf(ctx: ExtensionContext): number | undefined {
 /** The context size that starts automatic compaction, or `undefined` when it cannot run. */
 export function resolveTrigger(window: number | undefined, reserveTokens: number, triggerTokens: number): number | undefined {
     if (window === undefined || !(window > 0)) return undefined;
-    const trigger = window > triggerTokens ? triggerTokens : window - reserveTokens;
+    const trigger = window >= triggerTokens ? triggerTokens : window - reserveTokens;
     return trigger > 0 ? trigger : undefined;
 }

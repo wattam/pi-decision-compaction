@@ -4,6 +4,7 @@ import { contextTokens, showCompactionSizes } from "./compaction-message.ts";
 import { compactionLimits, contextWindowOf, DEFAULT_KEEP_SHARE, DEFAULT_TRIGGER_TOKENS, PROVIDER, readSettings, resolveDecisionModel, resolveTrigger, type DecisionModel, type DecisionSettings } from "./config.ts";
 import { compactByDecision, isTranscript, keptSize, type Attempt, type DecisionInput, type DecisionOutcome, type Fallback, type SavedDetails } from "./decision-compaction.ts";
 import { collectFileOps, inheritFileOps, rebuildPreparation, runPiCompaction } from "./pi-compaction.ts";
+import { guardThreshold } from "./threshold.ts";
 import type { StatusRequest } from "./status.ts";
 
 /** What `tryDecision` gives: a finished compaction, or the reason why Pi should compact instead. */
@@ -55,6 +56,7 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
     let model: DecisionModel | undefined;
     /** Set after a failed or cancelled compaction, so that Pi's threshold check does not repeat it at once. */
     let blocked = false;
+    let releaseThreshold: (() => void) | undefined;
     /** Fallback warnings to show after the compaction. Pi's interactive mode redraws the chat when it ends, which removes earlier notifications. */
     let pendingWarnings: string[] = [];
     let idleCheck: ReturnType<typeof setInterval> | undefined;
@@ -108,6 +110,14 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
     pi.on("session_start", (_event, ctx) => {
         const configured = readSettings(pi.getSettings() as Record<string, unknown>);
         settings = configured.settings;
+        releaseThreshold?.();
+        releaseThreshold = guardThreshold(ctx.sessionManager, () => {
+            const { trigger } = current(ctx);
+            if (blocked || trigger === undefined) return false;
+            // After compaction Pi reports null until fresh usage arrives. Match its projected estimate.
+            const tokens = ctx.getContextUsage()?.tokens ?? contextTokens(ctx.sessionManager.buildSessionProjection().messages);
+            return tokens >= trigger;
+        });
         const resolved = resolveDecisionModel(settings.decisionModel, ctx.modelRegistry);
         for (const warning of configured.warnings) report(ctx, warning, "warning");
         if ("warning" in resolved) {
@@ -202,6 +212,7 @@ export default function decisionCompaction(pi: ExtensionAPI): void {
 
     pi.on("session_shutdown", () => {
         clearInterval(idleCheck);
+        releaseThreshold?.();
         hideCompactionSizes();
     });
 

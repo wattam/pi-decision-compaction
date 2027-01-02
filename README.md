@@ -41,8 +41,8 @@ The context after a compaction is at most about `overhead + keepShare * (trigger
 
 ## Trigger
 
-- If the chat model's context window is larger than `triggerTokens`, the trigger is `triggerTokens`. Otherwise it is the window minus Pi's `reserveTokens`, including `compaction.modelOverrides`.
-- The context size is checked after every completed turn. Pi's own threshold check is cancelled below the trigger. Pi then shows `Auto-compaction cancelled`.
+- If the chat model's context window is at least `triggerTokens`, the trigger is `triggerTokens`. Only smaller windows use the window minus Pi's `reserveTokens`, including `compaction.modelOverrides`.
+- The context size is checked after every completed turn. Below the trigger, the extension skips Pi's automatic threshold compaction before it starts. This patches the private `AgentSession._runAutoCompaction`. Overflow recovery is unchanged.
 - `compaction.enabled: false` turns off automatic compaction. `/compact` still works.
 
 ## File lists

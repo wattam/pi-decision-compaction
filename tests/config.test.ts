@@ -46,13 +46,14 @@ test("a decisionCompaction value that is not an object gives one warning and kee
     }
 });
 
-test("the trigger is triggerTokens in larger windows and window minus reserve otherwise", (): void => {
+test("only windows smaller than triggerTokens subtract the reserve", (): void => {
     const cases: [window: number | undefined, reserve: number, trigger: number, expected: number | undefined][] = [
         [1_000_000, 700_000, 200_000, 200_000],
         [272_000, 50_000, 200_000, 200_000],
         [128_000, 5_000, 200_000, 123_000],
         [200_001, 5_000, 200_000, 200_000],
-        [200_000, 5_000, 200_000, 195_000],
+        [300_000, 100_000, 250_000, 250_000],
+        [200_000, 5_000, 200_000, 200_000],
         [5_000, 5_000, 200_000, undefined],
         [4_000, 5_000, 200_000, undefined],
         [0, 5_000, 200_000, undefined],

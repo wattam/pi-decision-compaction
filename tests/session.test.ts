@@ -394,6 +394,33 @@ test("a session resumed above Pi's threshold and the trigger compacts before the
     assert.ok(request.includes("compacted into the following transcript.") && !request.includes("300 LARGE"));
 });
 
+for (const tokens of [15_000, 25_000]) {
+    test(`before fresh usage, adding ${tokens} tokens ${tokens < TRIGGER ? "skips" : "starts"} pre-request compaction`, async (t: TestContext): Promise<void> => {
+        const pi: RunningPi = await startPi(t, {
+            reserveTokens: 90_000, usable: false,
+            manager(dir: string): SessionManager {
+                const manager: SessionManager = resumed(40_000)(dir);
+                manager.appendCompaction("Earlier summary.", manager.getLeafId()!, 40_000);
+                manager.appendCustomMessageEntry("fixture", lines(tokens / 25, "NEW"), false);
+                return manager;
+            },
+        });
+        assert.equal(pi.session.getContextUsage()?.tokens, null);
+        pi.respond((): AssistantMessage => reply("New summary."));
+        const { agent } = pi.session;
+        const message = agent.state.messages.find((item) => item.role === "assistant");
+        assert.ok(message);
+        const next = await agent.prepareNextTurnWithContext!({ message, toolResults: [], context: agent.state, newMessages: [] });
+        if (tokens < TRIGGER) {
+            assert.deepEqual(pi.events, []);
+        } else {
+            assert.equal(pi.events[0]?.type, "session_compact");
+            assert.equal(pi.events[0]?.reason, "threshold");
+            assert.ok(next?.context?.messages.some((item) => item.role === "compactionSummary" && item.summary === "New summary."));
+        }
+    });
+}
+
 test("a session resumed above the trigger but below Pi's threshold compacts after its first completed turn", async (t: TestContext): Promise<void> => {
     const pi: RunningPi = await startPi(t, { manager: resumed(25_000) });
     const [first, second]: string[] = await pi.prompt("Continue.", call("small"), reply("Done."));
@@ -402,11 +429,11 @@ test("a session resumed above the trigger but below Pi's threshold compacts afte
     assert.equal(kindOf(pi.compactions[0]), "decision");
 });
 
-test("Pi's threshold never compacts below the trigger", async (t: TestContext): Promise<void> => {
+test("Pi's earlier threshold does not start or cancel compaction below the trigger", async (t: TestContext): Promise<void> => {
     const pi: RunningPi = await startPi(t, { manager: resumed(15_000), reserveTokens: 90_000 });
     await pi.prompt("Continue.", reply("Done."));
     assert.equal(pi.compactions.length, 0);
-    assert.ok(pi.events.length > 0 && pi.events.every((event: CompactionEvent): boolean => event.type === "session_compact_failed" && event.reason === "threshold" && event.aborted));
+    assert.deepEqual(pi.events, []);
 });
 
 test("/compact runs Pi compaction when nothing would be cut", async (t: TestContext): Promise<void> => {
